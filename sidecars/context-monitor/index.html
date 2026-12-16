@@ -536,6 +536,50 @@
     flex-wrap: wrap;
     gap: 8px;
   }
+  .hero-diag-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    font-size: 11px;
+    line-height: 1.4;
+  }
+  .diag-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-weight: 600;
+    font-size: 10.5px;
+    flex-shrink: 0;
+  }
+  .diag-pill.ok { background: rgba(22, 163, 74, 0.12); color: #15803d; }
+  .diag-pill.info { background: rgba(37, 99, 235, 0.1); color: var(--indigo); }
+  .diag-pill.warn { background: rgba(245, 158, 11, 0.14); color: #b45309; }
+  .diag-pill.error { background: rgba(220, 38, 38, 0.12); color: #b91c1c; }
+  .preset-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .preset-chip {
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--muted);
+    font-size: 11px;
+    cursor: pointer;
+    transition: all 0.12s ease;
+  }
+  .preset-chip:hover { border-color: var(--indigo); color: var(--indigo); }
+  .preset-chip.active { background: rgba(37, 99, 235, 0.1); border-color: var(--indigo); color: var(--indigo); font-weight: 600; }
 
   /* 4 Crisp KPI Cards */
   .kpi-grid {
@@ -1115,6 +1159,11 @@
           <span id="heroHint">-</span>
           <span id="heroModeLine">-</span>
         </div>
+
+        <div class="hero-diag-row" id="heroDiagRow" style="display:none">
+          <span class="diag-pill info" id="heroDiagBadge">-</span>
+          <span id="heroDiagDetail" style="color:var(--muted);min-width:0;flex:1">-</span>
+        </div>
       </div>
 
       <div class="hero-actions">
@@ -1480,14 +1529,36 @@
     <!-- Timing -->
     <div class="drawer-section">
       <div class="drawer-sec-head"><span data-i18n="timingTitle">空闲等待与冷却时间</span></div>
+      <div class="preset-row">
+        <span style="font-size:11px;color:var(--subtle)" data-i18n="idlePresetLbl">快速预设:</span>
+        <button type="button" class="preset-chip" data-idle-preset="10" data-i18n="presetFast">10s 极速</button>
+        <button type="button" class="preset-chip" data-idle-preset="20" data-i18n="presetRec">20s 推荐</button>
+        <button type="button" class="preset-chip" data-idle-preset="60" data-i18n="presetSafe">60s 稳健</button>
+      </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
           <span data-i18n="idleWaitLbl">空闲等待 (秒)</span>
-          <input type="number" id="acIdleSec" class="p-input" min="2" max="600" value="120" style="text-align:center" />
+          <input type="number" id="acIdleSec" class="p-input" min="2" max="600" value="20" style="text-align:center" />
         </label>
         <label style="display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)">
           <span data-i18n="cooldownLbl">最小冷却 (秒)</span>
-          <input type="number" id="acCooldownSec" class="p-input" min="15" max="3600" value="120" style="text-align:center" />
+          <input type="number" id="acCooldownSec" class="p-input" min="15" max="3600" value="60" style="text-align:center" />
+        </label>
+      </div>
+      <div id="acUiSendOpts" style="display:none;flex-direction:column;gap:8px;margin-top:4px;padding-top:8px;border-top:1px dashed var(--border)">
+        <label style="display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11px;color:var(--muted)">
+          <span data-i18n="inputIdleLbl">键鼠静默保护 (秒)</span>
+          <input type="number" id="acInputIdleSec" class="p-input" min="5" max="60" value="12" style="width:76px;text-align:center" />
+        </label>
+        <label class="p-check">
+          <input type="checkbox" id="acDraftProtect" checked />
+          <span class="p-check-box"></span>
+          <span data-i18n="draftProtectLbl">草稿保护（检测到聊天输入框有未发送文字时跳过）</span>
+        </label>
+        <label class="p-check">
+          <input type="checkbox" id="acVerifySend" checked />
+          <span class="p-check-box"></span>
+          <span data-i18n="verifySendLbl">发送后验证生效（2.5s 内未触发压缩则 30s 后重试）</span>
         </label>
       </div>
       <div id="acLastResult" style="font-size:11px;color:var(--subtle)"></div>
@@ -1643,8 +1714,15 @@ const I18N = {
     ledgerLbl: 'Post-Compaction Memory Ledger (auto-restores modified/read file manifest)',
     handoffArchiveLbl: 'Auto-archive old session after handoff (soft-archives only after new session succeeds)',
     timingTitle: 'Idle Wait & Cooldown',
+    idlePresetLbl: 'Quick preset:',
+    presetFast: '10s Fast',
+    presetRec: '20s Recommended',
+    presetSafe: '60s Safe',
     idleWaitLbl: 'Idle Wait (sec)',
     cooldownLbl: 'Cooldown (sec)',
+    inputIdleLbl: 'Keyboard/Mouse Grace (sec)',
+    draftProtectLbl: 'Draft protection (skip if chat box contains unsent text)',
+    verifySendLbl: 'Verify send effect (retry after 30s if transcript stays idle)',
     testBtn: 'Test Trigger',
     testingBtn: 'Testing…',
     closeBtn: 'Close',
@@ -1920,8 +1998,15 @@ const I18N = {
     ledgerLbl: '压缩后防失忆账本注入（自动恢复修改/读取文件清单与进度）',
     handoffArchiveLbl: '接力成功后自动归档旧会话（仅在新会话创建成功后执行软归档）',
     timingTitle: '空闲等待与冷却时间',
+    idlePresetLbl: '快速预设:',
+    presetFast: '10s 极速',
+    presetRec: '20s 推荐',
+    presetSafe: '60s 稳健',
     idleWaitLbl: '空闲等待 (秒)',
     cooldownLbl: '最小冷却 (秒)',
+    inputIdleLbl: '键鼠静默保护 (秒)',
+    draftProtectLbl: '草稿保护（检测到聊天输入框有未发送文字时跳过）',
+    verifySendLbl: '发送后验证生效（2.5s 内未触发压缩则 30s 后重试）',
     testBtn: '测试触发',
     testingBtn: '测试中…',
     closeBtn: '关闭',
@@ -3511,12 +3596,20 @@ function renderAutoCompact(d) {
     if (sendKeyRow) {
       sendKeyRow.style.display = (initMode === 'ui_send' || initMode === 'toast_confirm') ? 'flex' : 'none';
     }
+    const uiSendOpts = document.getElementById('acUiSendOpts');
+    if (uiSendOpts) {
+      uiSendOpts.style.display = initMode === 'ui_send' ? 'flex' : 'none';
+    }
     const handoffOptRow = document.getElementById('acHandoffOptRow');
     if (handoffOptRow) {
       handoffOptRow.style.display = initMode === 'auto_handoff' ? 'flex' : 'none';
     }
-    document.getElementById('acIdleSec').value = cfg.idleSeconds || 120;
-    document.getElementById('acCooldownSec').value = cfg.cooldownSeconds || 120;
+    document.getElementById('acIdleSec').value = cfg.idleSeconds || 20;
+    document.getElementById('acCooldownSec').value = cfg.cooldownSeconds || 60;
+    document.getElementById('acInputIdleSec').value = cfg.inputIdleSeconds || 12;
+    document.getElementById('acDraftProtect').checked = cfg.draftProtect !== false;
+    document.getElementById('acVerifySend').checked = cfg.verifyCompactSend !== false;
+    syncIdlePresetButtons(Number(cfg.idleSeconds) || 20);
     document.getElementById('acLockManual').checked = tMode === 'manual_fixed';
     document.getElementById('acSubagentOffload').checked = cfg.subagentOffload !== false;
     document.getElementById('acPostCompactLedger').checked = cfg.postCompactLedger !== false;
@@ -3665,9 +3758,22 @@ function renderAutoCompact(d) {
   document.getElementById('heroHint').textContent = dict.heroHint(modeLabel, fmtNum(softWarn), fmtNum(adv.observedCeiling || ceiling));
   document.getElementById('heroModeLine').textContent = dict.heroActionLine(dict.modeShort[cfg.mode] || cfg.mode);
 
+  const diag = ac.liveDiagnosis;
+  const diagRow = document.getElementById('heroDiagRow');
+  if (diagRow && diag) {
+    diagRow.style.display = 'flex';
+    const isZh = state.lang === 'zh';
+    const badgeEl = document.getElementById('heroDiagBadge');
+    badgeEl.textContent = isZh ? diag.titleZh : diag.titleEn;
+    badgeEl.className = `diag-pill ${diag.severity || 'info'}`;
+    document.getElementById('heroDiagDetail').textContent = isZh ? diag.detailZh : diag.detailEn;
+  } else if (diagRow) {
+    diagRow.style.display = 'none';
+  }
+
   const lastResultText = cfg.lastTriggeredStatus
     ? dict.lastExec(cfg.lastTriggeredStatus)
-    : (cfg.lastSkipReason ? dict.lastExec(`Skip: ${cfg.lastSkipReason}`) : '');
+    : (diag ? dict.lastExec(state.lang === 'zh' ? diag.detailZh : diag.detailEn) : (cfg.lastSkipReason ? dict.lastExec(`Skip: ${cfg.lastSkipReason}`) : ''));
   document.getElementById('acLastResult').textContent = lastResultText;
 
   const banner = document.getElementById('acAlertBanner');
@@ -4675,11 +4781,20 @@ async function fetchData() {
   }
 }
 
+function syncIdlePresetButtons(val) {
+  document.querySelectorAll('[data-idle-preset]').forEach((btn) => {
+    btn.classList.toggle('active', Number(btn.dataset.idlePreset) === Number(val));
+  });
+}
+
 async function saveAutoCompactSettings(overrides = {}, silent = false) {
+  if (!acInitialized && !overrides._allowPreInit) return;
   const lockManual = document.getElementById('acLockManual').checked;
   const curMode = state.data?.autoCompact?.thresholdMode || 'auto';
   const langPref = document.getElementById('uiLang').value || 'auto';
   const resolvedLang = resolveUiLang(langPref);
+  const idleVal = Number(document.getElementById('acIdleSec').value) || 20;
+  syncIdlePresetButtons(idleVal);
   const payload = {
     enabled: document.getElementById('acEnabled').checked,
     lang: langPref,
@@ -4688,6 +4803,9 @@ async function saveAutoCompactSettings(overrides = {}, silent = false) {
     thresholdK: Number(document.getElementById('acThresholdK').value) || 180,
     mode: document.getElementById('acMode').value,
     sendKey: document.getElementById('acSendKey').value,
+    inputIdleSeconds: Number(document.getElementById('acInputIdleSec').value) || 12,
+    draftProtect: document.getElementById('acDraftProtect').checked,
+    verifyCompactSend: document.getElementById('acVerifySend').checked,
     subagentOffload: document.getElementById('acSubagentOffload').checked,
     postCompactLedger: document.getElementById('acPostCompactLedger').checked,
     handoffArchiveOld: document.getElementById('acHandoffArchiveOld').checked,
@@ -4696,10 +4814,11 @@ async function saveAutoCompactSettings(overrides = {}, silent = false) {
     idleGuardMinK: Number(document.getElementById('acIdleMinK').value) || 120,
     idleGuardResetMin: Number(document.getElementById('acIdleResetMin').value) || 5,
     idleGuardMaxPerHour: Number(document.getElementById('acIdleMaxPerHour').value) || 6,
-    idleSeconds: Number(document.getElementById('acIdleSec').value) || 120,
-    cooldownSeconds: Number(document.getElementById('acCooldownSec').value) || 120,
+    idleSeconds: idleVal,
+    cooldownSeconds: Number(document.getElementById('acCooldownSec').value) || 60,
     ...overrides,
   };
+  delete payload._allowPreInit;
   const res = await fetch('./api/auto-compact', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -4751,7 +4870,9 @@ document.getElementById('uiLang').onchange = async (e) => {
   state.lang = resolveUiLang(nextPref);
   syncedResolvedLang = state.lang;
   applyI18n();
-  await saveAutoCompactSettings({ lang: nextPref, resolvedLang: state.lang }, true);
+  if (acInitialized) {
+    await saveAutoCompactSettings({ lang: nextPref, resolvedLang: state.lang }, true);
+  }
 };
 
 document.getElementById('logSearch').oninput = (e) => {
@@ -4858,11 +4979,26 @@ document.getElementById('acMode').onchange = () => {
   const m = document.getElementById('acMode').value;
   const sendKeyRow = document.getElementById('acSendKeyRow');
   if (sendKeyRow) sendKeyRow.style.display = (m === 'ui_send' || m === 'toast_confirm') ? 'flex' : 'none';
+  const uiSendOpts = document.getElementById('acUiSendOpts');
+  if (uiSendOpts) uiSendOpts.style.display = m === 'ui_send' ? 'flex' : 'none';
   const handoffOptRow = document.getElementById('acHandoffOptRow');
   if (handoffOptRow) handoffOptRow.style.display = m === 'auto_handoff' ? 'flex' : 'none';
   syncIdleGuardModeUI(m);
   saveAutoCompactSettings({}, true);
 };
+document.querySelectorAll('[data-idle-preset]').forEach((btn) => {
+  btn.onclick = () => {
+    const val = Number(btn.dataset.idlePreset) || 20;
+    document.getElementById('acIdleSec').value = val;
+    syncIdlePresetButtons(val);
+    saveAutoCompactSettings({ idleSeconds: val }, false);
+  };
+});
+document.getElementById('acIdleSec').onchange = () => saveAutoCompactSettings({}, true);
+document.getElementById('acCooldownSec').onchange = () => saveAutoCompactSettings({}, true);
+document.getElementById('acInputIdleSec').onchange = () => saveAutoCompactSettings({}, true);
+document.getElementById('acDraftProtect').onchange = () => saveAutoCompactSettings({}, true);
+document.getElementById('acVerifySend').onchange = () => saveAutoCompactSettings({}, true);
 document.getElementById('acHandoffArchiveOld').onchange = () => saveAutoCompactSettings({}, true);
 document.getElementById('acSendKey').onchange = () => saveAutoCompactSettings({}, true);
 document.getElementById('acSaveBtn').onclick = async () => {

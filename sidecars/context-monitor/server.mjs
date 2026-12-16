@@ -1,18 +1,19 @@
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { readJsonSafe, writeJsonAtomic } from '../../lib/atomic-json.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..', '..');
-const PLUGIN_REPO_URL = 'https://github.com/FableFatale/antigravity-context-monitor';
+const PLUGIN_REPO_URL = 'https://github.com/hhh111h/antigravity-context-monitor';
 const PLUGIN_GIT_URL = `${PLUGIN_REPO_URL}.git`;
 const PLUGIN_RELEASES_URL = `${PLUGIN_REPO_URL}/releases`;
-const PLUGIN_RAW_MANIFEST_URL = 'https://raw.githubusercontent.com/FableFatale/antigravity-context-monitor/main/plugin.json';
-const PLUGIN_TAGS_API = 'https://api.github.com/repos/FableFatale/antigravity-context-monitor/tags?per_page=10';
+const PLUGIN_RAW_MANIFEST_URL = 'https://raw.githubusercontent.com/hhh111h/antigravity-context-monitor/main/plugin.json';
+const PLUGIN_TAGS_API = 'https://api.github.com/repos/hhh111h/antigravity-context-monitor/tags?per_page=10';
 const PORT = Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) || 0;
 const APP_DATA = process.env.ANTIGRAVITY_APP_DATA_DIR || join(homedir(), '.gemini', 'antigravity');
 const BRAIN_DIR = join(APP_DATA, 'brain');
@@ -923,10 +924,13 @@ export const DEFAULT_AUTO_COMPACT = {
   manualSetAt: 0,
   effectiveThresholdK: 180,
   effectiveThresholdReason: 'Auto-calculated by model & recent history',
-  idleSeconds: 120,
-  cooldownSeconds: 120,
+  idleSeconds: 20,
+  cooldownSeconds: 60,
+  inputIdleSeconds: 12,
   mode: 'auto_handoff', // 'auto_handoff' | 'ui_send' | 'toast_confirm' | 'hook_block'
   sendKey: 'enter', // 'enter' | 'ctrl_enter'
+  draftProtect: true,
+  verifyCompactSend: true,
   subagentOffload: true,
   postCompactLedger: true,
   handoffArchiveOld: true,
@@ -1003,40 +1007,75 @@ const VALID_MODES = new Set(['ui_send', 'toast_confirm', 'hook_block', 'auto_han
 const VALID_SEND_KEYS = new Set(['enter', 'ctrl_enter']);
 const VALID_THRESHOLD_MODES = new Set(['auto', 'manual_next', 'manual_fixed']);
 
-function loadAutoCompactConfig() {
+let autoCompactDiskLoaded = false;
+
+function normalizeLoadedConfig(parsed) {
+  const merged = {
+    ...DEFAULT_AUTO_COMPACT,
+    ...parsed,
+    history: Array.isArray(parsed.history) ? parsed.history.slice(0, 30) : [],
+  };
+  if (!VALID_MODES.has(merged.mode)) merged.mode = 'auto_handoff';
+  return merged;
+}
+
+function loadAutoCompactConfig(previousCfg = null) {
+  const res = readJsonSafe(AUTO_COMPACT_PATH, { retries: 4, retryDelayMs: 25 });
+  if (res.ok && res.exists && res.data && typeof res.data === 'object') {
+    autoCompactDiskLoaded = true;
+    return normalizeLoadedConfig(res.data);
+  }
+  if (res.ok && !res.exists) {
+    autoCompactDiskLoaded = true;
+    return { ...DEFAULT_AUTO_COMPACT };
+  }
+  // File exists on disk but could not be read/parsed after retries:
+  // NEVER reset to DEFAULT_AUTO_COMPACT (would revert ui_send -> auto_handoff and wipe history).
+  return previousCfg || null;
+}
+
+function saveAutoCompactConfig(cfg, { forceUserWrite = false } = {}) {
   try {
-    if (existsSync(AUTO_COMPACT_PATH)) {
-      const parsed = JSON.parse(readFileSync(AUTO_COMPACT_PATH, 'utf-8'));
-      const merged = {
-        ...DEFAULT_AUTO_COMPACT,
-        ...parsed,
-        history: Array.isArray(parsed.history) ? parsed.history.slice(0, 20) : [],
-      };
-      if (!VALID_MODES.has(merged.mode)) merged.mode = 'auto_handoff';
-      return merged;
+    if (!forceUserWrite && !autoCompactDiskLoaded && existsSync(AUTO_COMPACT_PATH)) {
+      return false;
+    }
+    const res = writeJsonAtomic(AUTO_COMPACT_PATH, cfg, { retries: 5, retryDelayMs: 25 });
+    if (res.ok) {
+      autoCompactDiskLoaded = true;
+      try { autoCompactConfigMtime = statSync(AUTO_COMPACT_PATH).mtimeMs; } catch {}
+      return true;
     }
   } catch {}
-  return { ...DEFAULT_AUTO_COMPACT };
+  return false;
 }
 
-function saveAutoCompactConfig(cfg) {
-  try {
-    mkdirSync(PLUGIN_DATA_DIR, { recursive: true });
-    writeFileSync(AUTO_COMPACT_PATH, JSON.stringify(cfg, null, 2), 'utf-8');
-  } catch {}
-}
-
-let autoCompactConfig = loadAutoCompactConfig();
+const initialAutoCompactConfig = loadAutoCompactConfig(null);
+let autoCompactConfig = initialAutoCompactConfig || { ...DEFAULT_AUTO_COMPACT };
 let autoCompactConfigMtime = 0;
+if (initialAutoCompactConfig && existsSync(AUTO_COMPACT_PATH)) {
+  try { autoCompactConfigMtime = statSync(AUTO_COMPACT_PATH).mtimeMs; } catch {}
+}
 let autoCompactRunning = false;
+
+const runtimeDiagnostics = {
+  lastEvaluatedAt: 0,
+  lastSkipReason: autoCompactConfig.lastSkipReason || '',
+  lastSkipAt: autoCompactConfig.lastSkipAt || 0,
+  lastSkipMessage: '',
+  unverifiedRetryUntil: 0,
+  lastUnverifiedConvId: '',
+};
 
 function syncAutoCompactConfigFromDisk(force = false) {
   try {
     if (!existsSync(AUTO_COMPACT_PATH)) return;
     const st = statSync(AUTO_COMPACT_PATH);
-    if (force || st.mtimeMs !== autoCompactConfigMtime) {
-      autoCompactConfig = loadAutoCompactConfig();
-      autoCompactConfigMtime = st.mtimeMs;
+    if (force || !autoCompactDiskLoaded || st.mtimeMs !== autoCompactConfigMtime) {
+      const next = loadAutoCompactConfig(autoCompactDiskLoaded ? autoCompactConfig : null);
+      if (next) {
+        autoCompactConfig = next;
+        autoCompactConfigMtime = st.mtimeMs;
+      }
     }
   } catch {}
 }
@@ -1131,6 +1170,7 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
   }
   const requireForeground = Boolean(options.requireForeground);
   const minInputIdleMs = Math.max(0, Number(options.minInputIdleMs) || 0);
+  const draftProtect = options.draftProtect !== false;
   const keepClipboard = Boolean(options.keepClipboard);
   const targetTokens = Array.isArray(options.targetTokens) ? options.targetTokens : [];
   const otherTokens = Array.isArray(options.otherTokens) ? options.otherTokens : [];
@@ -1180,6 +1220,88 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
             `$inputIdleMs = [Win32]::GetInputIdleMs()`,
             `if ($inputIdleMs -lt ${minInputIdleMs}) {`,
             '  @{ ok = $false; deferred = $true; reason = "DEFERRED_USER_ACTIVE"; message = ("检测到键鼠正在输入 (" + [int]($inputIdleMs / 1000) + "s)，已静默顺延") } | ConvertTo-Json -Compress',
+            '  exit 0',
+            '}',
+            'Add-Type -AssemblyName UIAutomationClient -ErrorAction SilentlyContinue',
+            'Add-Type -AssemblyName UIAutomationTypes -ErrorAction SilentlyContinue',
+            'function Get-UiaText($el) {',
+            '  if ($null -eq $el) { return "" }',
+            '  try {',
+            '    $vp = $null',
+            '    if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {',
+            '      $v = ([string]$vp.Current.Value) -replace "[\\u200B-\\u200D\\uFEFF]", ""',
+            '      return $v.Trim()',
+            '    }',
+            '  } catch {}',
+            '  try {',
+            '    $tp = $null',
+            '    if ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {',
+            '      $t = ([string]$tp.DocumentRange.GetText(256)) -replace "[\\u200B-\\u200D\\uFEFF]", ""',
+            '      return $t.Trim()',
+            '    }',
+            '  } catch {}',
+            '  return ""',
+            '}',
+            `$draftProtect = ${draftProtect ? '$true' : '$false'}`,
+            '$focusedEl = $null',
+            '$focusedIsInput = $false',
+            'try {',
+            '  $focusedEl = [System.Windows.Automation.AutomationElement]::FocusedElement',
+            '  if ($null -ne $focusedEl) {',
+            '    $fct = $focusedEl.Current.ControlType',
+            '    $focusedIsInput = ($fct -eq [System.Windows.Automation.ControlType]::Edit) -or ($fct -eq [System.Windows.Automation.ControlType]::Document)',
+            '    if ($draftProtect -and $focusedIsInput) {',
+            '      $fTxt = Get-UiaText $focusedEl',
+            '      if ($fTxt.Length -gt 0 -and $fTxt -ne "/compact") {',
+            '        @{ ok = $false; deferred = $true; reason = "DEFERRED_DRAFT_PRESENT"; message = "检测到当前输入框有未发送草稿，已保护暂不发送 /compact" } | ConvertTo-Json -Compress',
+            '        exit 0',
+            '      }',
+            '    }',
+            '  }',
+            '} catch {}',
+            '$chatEl = $null',
+            'try {',
+            '  $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)',
+            '  if ($null -ne $rootEl) {',
+            '    $winRect = $rootEl.Current.BoundingRectangle',
+            '    $editCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)',
+            '    $docCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document)',
+            '    $inputCond = New-Object System.Windows.Automation.OrCondition($editCond, $docCond)',
+            '    $cands = $rootEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $inputCond)',
+            '    $bestScore = -999999',
+            '    foreach ($ed in $cands) {',
+            '      try {',
+            '        if (-not $ed.Current.IsKeyboardFocusable -or $ed.Current.IsOffscreen) { continue }',
+            '        $nm = [string]$ed.Current.Name',
+            '        if ($nm -match "Search|搜索|検索|Rechercher|Suchen|Filter|筛选|Terminal|终端|Command Palette") { continue }',
+            '        $er = $ed.Current.BoundingRectangle',
+            '        if ($er.Width -lt 140 -or $er.Height -le 0) { continue }',
+            '        $inBottom = ($winRect.Height -le 0) -or ($er.Top -gt ($winRect.Top + $winRect.Height * 0.45))',
+            '        if (-not $inBottom) { continue }',
+            '        $score = [int]$er.Top + [int]($er.Width * 0.1)',
+            '        if ($score -gt $bestScore) { $bestScore = $score; $chatEl = $ed }',
+            '      } catch {}',
+            '    }',
+            '  }',
+            '} catch {}',
+            'if ($null -ne $chatEl) {',
+            '  if ($draftProtect) {',
+            '    $cTxt = Get-UiaText $chatEl',
+            '    if ($cTxt.Length -gt 0 -and $cTxt -ne "/compact") {',
+            '      @{ ok = $false; deferred = $true; reason = "DEFERRED_DRAFT_PRESENT"; message = "检测到聊天输入框有未发送草稿，已保护暂不发送 /compact" } | ConvertTo-Json -Compress',
+            '      exit 0',
+            '    }',
+            '  }',
+            '  $sameFocus = $false',
+            '  if ($null -ne $focusedEl) { try { $sameFocus = [System.Windows.Automation.Automation]::Compare($focusedEl, $chatEl) } catch {} }',
+            '  if (-not $sameFocus) { try { $chatEl.SetFocus(); Start-Sleep -Milliseconds 100 } catch {} }',
+            '} elseif (-not $focusedIsInput) {',
+            '  @{ ok = $false; deferred = $true; reason = "DEFERRED_NO_CHAT_INPUT"; message = "未定位到空闲聊天输入框（焦点不在聊天区），已静默挂起避免误发" } | ConvertTo-Json -Compress',
+            '  exit 0',
+            '}',
+            '$preSendIdleMs = [Win32]::GetInputIdleMs()',
+            'if ($preSendIdleMs -lt 2000) {',
+            '  @{ ok = $false; deferred = $true; reason = "DEFERRED_USER_ACTIVE"; message = ("发送前检测到键鼠活动 (" + [int]($preSendIdleMs / 1000) + "s)，已静默顺延") } | ConvertTo-Json -Compress',
             '  exit 0',
             '}',
           ]
@@ -1360,11 +1482,24 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
     }
 
     const execFn = options._execFile || execFile;
-    const child = execFn(
+    const encodedCmd = Buffer.from(psScript, 'utf16le').toString('base64');
+    let psArgs;
+    let tmpPs1Path = null;
+    if (encodedCmd.length <= 28000) {
+      psArgs = ['-NoProfile', '-WindowStyle', 'Hidden', '-STA', '-EncodedCommand', encodedCmd];
+    } else {
+      tmpPs1Path = join(tmpdir(), `agy-compact-${process.pid}-${Date.now()}.ps1`);
+      writeFileSync(tmpPs1Path, `\uFEFF${psScript}`, 'utf8');
+      psArgs = ['-NoProfile', '-WindowStyle', 'Hidden', '-STA', '-ExecutionPolicy', 'Bypass', '-File', tmpPs1Path];
+    }
+    execFn(
       'powershell.exe',
-      ['-NoProfile', '-WindowStyle', 'Hidden', '-STA', '-Command', '-'],
+      psArgs,
       { timeout: timeoutMs, encoding: 'utf8', windowsHide: true },
       (err, stdout, stderr) => {
+        if (tmpPs1Path) {
+          try { unlinkSync(tmpPs1Path); } catch {}
+        }
         if (err) {
           resolve(formatPowerShellError(err, stderr));
           return;
@@ -1377,10 +1512,6 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
         }
       }
     );
-    if (child && child.stdin) {
-      if (typeof child.stdin.on === 'function') child.stdin.on('error', () => {});
-      child.stdin.end(psScript, 'utf8');
-    }
   });
 }
 
@@ -1622,15 +1753,14 @@ function loadHookState() {
   return {};
 }
 
-export function selectActiveWatermark(
+export function getActiveCandidateWatermarks(
   convs,
   hookState = {},
   convServiceMap = new Map(),
   now = Date.now(),
-  maxIdleMs = 0,
-  options = {}
+  maxIdleMs = 0
 ) {
-  if (!Array.isArray(convs) || convs.length === 0) return null;
+  if (!Array.isArray(convs) || convs.length === 0) return [];
   const topLevel = [];
   for (const c of convs) {
     if (!c) continue;
@@ -1644,7 +1774,7 @@ export function selectActiveWatermark(
     );
     if (isSubagent || isArchived) continue;
     topLevel.push(c);
-    if (topLevel.length >= 8) break;
+    if (topLevel.length >= 20) break;
   }
 
   const candidates = [];
@@ -1682,7 +1812,18 @@ export function selectActiveWatermark(
       mtimeMs: c.mtimeMs,
     });
   }
+  return candidates;
+}
 
+export function selectActiveWatermark(
+  convs,
+  hookState = {},
+  convServiceMap = new Map(),
+  now = Date.now(),
+  maxIdleMs = 0,
+  options = {}
+) {
+  const candidates = getActiveCandidateWatermarks(convs, hookState, convServiceMap, now, maxIdleMs);
   if (candidates.length === 0) return null;
   const preferThresh = Number(options?.preferIdleOverThresholdTokens) || 0;
   if (preferThresh > 0) {
@@ -1963,63 +2104,108 @@ async function triggerCompactNow(source = 'manual_toast') {
 async function evaluateAutoCompact(forceTest = false) {
   syncAutoCompactConfigFromDisk();
   if (autoCompactRunning) return { skipped: true, reason: 'BUSY' };
+  const now = Date.now();
+  const maxIdleWindowMs = forceTest ? 0 : 2 * 60 * 60 * 1000;
+  const allConvs = getAllConversations();
+  const hookStateNow = loadHookState();
+  const allCandidates = getActiveCandidateWatermarks(allConvs, hookStateNow, convServiceCache.map, now, maxIdleWindowMs);
   const hintThresholdTokens = (Number(autoCompactConfig.effectiveThresholdK) || Number(autoCompactConfig.thresholdK) || 180) * 1000;
-  const target = getLatestActiveWatermark(
-    forceTest ? 0 : 30 * 60 * 1000,
-    forceTest ? {} : { preferIdleOverThresholdTokens: hintThresholdTokens }
-  );
+  let target = forceTest
+    ? (allCandidates[0] || null)
+    : (allCandidates.find((wm) => !wm.agentBusy && wm.lastEventType !== 'CHECKPOINT' && wm.contextTotal >= hintThresholdTokens) || allCandidates[0] || null);
+
   const eff = resolveEffectiveThreshold(target);
   const idleGuard = resolveEffectiveIdleGuard(eff.effectiveK);
-  const now = Date.now();
   const thresholdTokens = eff.effectiveTokens;
-  const idleMs = Math.max(2, Number(autoCompactConfig.idleSeconds) || 120) * 1000;
-  const cooldownMs = Math.max(15, Number(autoCompactConfig.cooldownSeconds) || 120) * 1000;
+  const idleMs = Math.max(2, Number(autoCompactConfig.idleSeconds) || 20) * 1000;
+  const cooldownMs = Math.max(15, Number(autoCompactConfig.cooldownSeconds) || 60) * 1000;
+  const inputIdleMs = Math.max(5, Math.min(60, Number(autoCompactConfig.inputIdleSeconds) || 12)) * 1000;
   const mode = VALID_MODES.has(autoCompactConfig.mode) ? autoCompactConfig.mode : 'auto_handoff';
-  let triggerReason = 'threshold';
 
-  const recordSkip = (reason) => {
+  const recordSkip = (reason, message = '') => {
     if (forceTest || !reason) return;
-    if (autoCompactConfig.lastSkipReason !== reason || now - (autoCompactConfig.lastSkipAt || 0) >= 30000) {
-      autoCompactConfig.lastSkipReason = reason;
-      autoCompactConfig.lastSkipAt = now;
-      saveAutoCompactConfig(autoCompactConfig);
-      try { autoCompactConfigMtime = statSync(AUTO_COMPACT_PATH).mtimeMs; } catch {}
-    }
+    runtimeDiagnostics.lastEvaluatedAt = now;
+    runtimeDiagnostics.lastSkipReason = reason;
+    runtimeDiagnostics.lastSkipAt = now;
+    if (message) runtimeDiagnostics.lastSkipMessage = message;
+    autoCompactConfig.lastSkipReason = reason;
+    autoCompactConfig.lastSkipAt = now;
   };
-  const skipWith = (reason) => {
-    recordSkip(reason);
-    return { skipped: true, reason };
+  const skipWith = (reason, message = '') => {
+    recordSkip(reason, message);
+    return { skipped: true, reason, ...(message ? { message } : {}) };
   };
 
+  let dispatchList = [];
   if (!forceTest) {
     if (!autoCompactConfig.enabled) return skipWith('DISABLED');
     if (mode === 'hook_block' || mode === 'auto_handoff') return skipWith('HANDLED_BY_HOOK');
     if (!target) return skipWith('NO_ACTIVE_SESSION');
-    if (target.lastEventType === 'CHECKPOINT') return skipWith('ALREADY_COMPACTED');
-    if (
-      autoCompactConfig.lastTriggeredConvId === target.convId &&
-      autoCompactConfig.lastTriggeredEventTs &&
-      autoCompactConfig.lastTriggeredEventTs === target.lastEventTs
-    ) {
-      return skipWith('ALREADY_TRIGGERED_FOR_TURN');
-    }
-    const isOverThreshold = target.contextTotal >= thresholdTokens;
-    const idleElapsedMs = now - target.lastEventTs;
-    const isIdleTtlReady = Boolean(
-      !isOverThreshold &&
-      idleGuard.enabled &&
-      target.contextTotal >= idleGuard.minTokens &&
-      idleElapsedMs >= idleGuard.resetMs
-    );
-    if (!isOverThreshold && !isIdleTtlReady) return skipWith('BELOW_THRESHOLD');
-    if (isIdleTtlReady && idleGuard.recentTriggersCount >= idleGuard.maxPerHour) {
-      return skipWith('IDLE_LIMIT_REACHED');
-    }
-    if (isIdleTtlReady) triggerReason = 'idle_ttl';
     if (now < (autoCompactConfig.snoozedUntil || 0)) return skipWith('SNOOZED');
-    if (target.agentBusy) return skipWith('AGENT_WORKING');
-    if (idleElapsedMs < idleMs) return skipWith('SESSION_BUSY');
     if (now - (autoCompactConfig.lastTriggeredAt || 0) < cooldownMs) return skipWith('COOLDOWN');
+    if (now < (runtimeDiagnostics.unverifiedRetryUntil || 0) && target.convId === runtimeDiagnostics.lastUnverifiedConvId) {
+      return skipWith('RETRY_BACKOFF');
+    }
+
+    if (mode === 'ui_send') {
+      for (const wm of allCandidates) {
+        if (wm.lastEventType === 'CHECKPOINT') continue;
+        if (
+          autoCompactConfig.lastTriggeredConvId === wm.convId &&
+          autoCompactConfig.lastTriggeredEventTs &&
+          autoCompactConfig.lastTriggeredEventTs === wm.lastEventTs
+        ) {
+          continue;
+        }
+        if (now < (runtimeDiagnostics.unverifiedRetryUntil || 0) && wm.convId === runtimeDiagnostics.lastUnverifiedConvId) {
+          continue;
+        }
+        const overThresh = wm.contextTotal >= thresholdTokens;
+        const elapsed = now - wm.lastEventTs;
+        const idleTtlReady = Boolean(
+          !overThresh &&
+          idleGuard.enabled &&
+          wm.contextTotal >= idleGuard.minTokens &&
+          elapsed >= idleGuard.resetMs &&
+          idleGuard.recentTriggersCount < idleGuard.maxPerHour
+        );
+        if (!overThresh && !idleTtlReady) continue;
+        if (wm.agentBusy || elapsed < idleMs) continue;
+        dispatchList.push({ wm, triggerReason: idleTtlReady ? 'idle_ttl' : 'threshold' });
+        if (dispatchList.length >= 4) break;
+      }
+      if (dispatchList.length > 0) {
+        target = dispatchList[0].wm;
+      }
+    }
+
+    if (dispatchList.length === 0) {
+      if (target.lastEventType === 'CHECKPOINT') return skipWith('ALREADY_COMPACTED');
+      if (
+        autoCompactConfig.lastTriggeredConvId === target.convId &&
+        autoCompactConfig.lastTriggeredEventTs &&
+        autoCompactConfig.lastTriggeredEventTs === target.lastEventTs
+      ) {
+        return skipWith('ALREADY_TRIGGERED_FOR_TURN');
+      }
+      const isOverThreshold = target.contextTotal >= thresholdTokens;
+      const idleElapsedMs = now - target.lastEventTs;
+      const isIdleTtlReady = Boolean(
+        !isOverThreshold &&
+        idleGuard.enabled &&
+        target.contextTotal >= idleGuard.minTokens &&
+        idleElapsedMs >= idleGuard.resetMs
+      );
+      if (!isOverThreshold && !isIdleTtlReady) return skipWith('BELOW_THRESHOLD');
+      if (isIdleTtlReady && idleGuard.recentTriggersCount >= idleGuard.maxPerHour) {
+        return skipWith('IDLE_LIMIT_REACHED');
+      }
+      if (target.agentBusy) return skipWith('AGENT_WORKING');
+      if (idleElapsedMs < idleMs) return skipWith('SESSION_BUSY');
+      dispatchList = [{ wm: target, triggerReason: isIdleTtlReady ? 'idle_ttl' : 'threshold' }];
+    }
+  } else {
+    dispatchList = [{ wm: target, triggerReason: 'threshold' }];
   }
 
   let lockAcquired = false;
@@ -2033,14 +2219,6 @@ async function evaluateAutoCompact(forceTest = false) {
     if (!forceTest) {
       syncAutoCompactConfigFromDisk(true);
       const nowLocked = Date.now();
-      if (
-        target &&
-        autoCompactConfig.lastTriggeredConvId === target.convId &&
-        autoCompactConfig.lastTriggeredEventTs &&
-        autoCompactConfig.lastTriggeredEventTs === target.lastEventTs
-      ) {
-        return skipWith('ALREADY_TRIGGERED_FOR_TURN');
-      }
       if (nowLocked - (autoCompactConfig.lastTriggeredAt || 0) < cooldownMs) {
         return skipWith('COOLDOWN');
       }
@@ -2048,90 +2226,153 @@ async function evaluateAutoCompact(forceTest = false) {
         return skipWith('SNOOZED');
       }
     }
-    const tDict = BACKEND_I18N[resolveLang(autoCompactConfig)] || BACKEND_I18N.en;
-    const toastMeta = {
-      title: tDict.toastTitle,
-      line1: tDict.toastLine1(fmtKShort(target?.contextTotal || thresholdTokens), eff.effectiveK, target?.model || 'Active Model'),
-      line2: (target?.convTitle || tDict.toastLine2).slice(0, 32),
-    };
-    const recentOthers = !forceTest && target
-      ? getAllConversations()
-          .slice(0, 6)
-          .filter((c) => c.id !== target.convId && now - c.mtimeMs < 15 * 60 * 1000)
-      : [];
-    const hookStateNow = loadHookState();
-    const anyOtherBusy = recentOthers.some((c) => {
-      const lsState = c.lsRunState || convServiceCache.map.get(c.id)?.runState || '';
-      if (lsState === 'RUN_STATE_RUNNING' || lsState === 'RUN_STATE_CANCELLING') return true;
-      if (lsState === 'RUN_STATE_IDLE') return false;
-      const hs = hookStateNow[c.id] || {};
-      const hBusy = Boolean(hs.turnActive && !hs.fullyIdle && (hs.startedAt || 0) > (hs.stoppedAt || 0) && now - (hs.startedAt || 0) < 10 * 60 * 1000);
-      return Boolean(c.transcriptBusy || hBusy);
-    });
-    const targetTokens = target ? extractTitleTokens(target.convTitle) : [];
-    const otherTokens = [...new Set(recentOthers.flatMap((c) => extractTitleTokens(c.title)))].filter((t) => !targetTokens.includes(t));
 
-    const res = mode === 'hook_block'
-      ? {
-          ok: true,
-          reason: 'HOOK_ACTIVE',
-          message: `Hook 硬拦截已就绪：下次对话前若上下文占用 >= ${eff.effectiveK}K 将自动暂停等待 /compact`,
+    const tDict = BACKEND_I18N[resolveLang(autoCompactConfig)] || BACKEND_I18N.en;
+    const recentConvsWindow = allConvs.slice(0, 8).filter((c) => now - c.mtimeMs < 15 * 60 * 1000);
+
+    let chosen = dispatchList[0];
+    let res = null;
+    let tPath = null;
+    let beforeSize = 0;
+    let beforeMtime = 0;
+
+    if (mode === 'hook_block') {
+      res = {
+        ok: true,
+        reason: 'HOOK_ACTIVE',
+        message: `Hook 硬拦截已就绪：下次对话前若上下文占用 >= ${eff.effectiveK}K 将自动暂停等待 /compact`,
+      };
+    } else if (mode === 'auto_handoff') {
+      res = {
+        ok: true,
+        reason: 'HANDOFF_READY',
+        message: `无侵入自动接力已就绪：下次对话前若上下文占用 >= ${eff.effectiveK}K 将由 Agent 撰写交接简报并通过 ConversationService API 开启新会话`,
+      };
+    } else {
+      for (let i = 0; i < dispatchList.length; i++) {
+        const cand = dispatchList[i];
+        const wm = cand.wm;
+        if (!forceTest && wm) {
+          if (
+            autoCompactConfig.lastTriggeredConvId === wm.convId &&
+            autoCompactConfig.lastTriggeredEventTs &&
+            autoCompactConfig.lastTriggeredEventTs === wm.lastEventTs
+          ) {
+            continue;
+          }
         }
-      : mode === 'auto_handoff'
-      ? {
-          ok: true,
-          reason: 'HANDOFF_READY',
-          message: `无侵入自动接力已就绪：下次对话前若上下文占用 >= ${eff.effectiveK}K 将由 Agent 撰写交接简报并通过 ConversationService API 开启新会话`,
+        chosen = cand;
+        const recentOthers = !forceTest && wm
+          ? recentConvsWindow.filter((c) => c.id !== wm.convId)
+          : [];
+        const anyOtherBusy = recentOthers.some((c) => {
+          const lsState = c.lsRunState || convServiceCache.map.get(c.id)?.runState || '';
+          if (lsState === 'RUN_STATE_RUNNING' || lsState === 'RUN_STATE_CANCELLING') return true;
+          if (lsState === 'RUN_STATE_IDLE') return false;
+          const hs = hookStateNow[c.id] || {};
+          const hBusy = Boolean(hs.turnActive && !hs.fullyIdle && (hs.startedAt || 0) > (hs.stoppedAt || 0) && now - (hs.startedAt || 0) < 10 * 60 * 1000);
+          return Boolean(c.transcriptBusy || hBusy);
+        });
+        const targetTokens = wm ? extractTitleTokens(wm.convTitle) : [];
+        const otherTokens = [...new Set(recentOthers.flatMap((c) => extractTitleTokens(c.title)))].filter((t) => !targetTokens.includes(t));
+        const toastMeta = {
+          title: tDict.toastTitle,
+          line1: tDict.toastLine1(fmtKShort(wm?.contextTotal || thresholdTokens), eff.effectiveK, wm?.model || 'Active Model'),
+          line2: (wm?.convTitle || tDict.toastLine2).slice(0, 32),
+        };
+
+        tPath = !forceTest && wm?.convId ? getTranscriptPath(wm.convId) : null;
+        beforeSize = 0;
+        beforeMtime = 0;
+        if (tPath && existsSync(tPath)) {
+          try {
+            const st = statSync(tPath);
+            beforeSize = st.size;
+            beforeMtime = st.mtimeMs;
+          } catch {}
         }
-      : await runPlatformCompact(mode, toastMeta, {
+
+        res = await runPlatformCompact(mode, toastMeta, {
           requireForeground: !forceTest && mode === 'ui_send',
-          minInputIdleMs: !forceTest && mode === 'ui_send' ? Math.min(6000, Math.max(3000, Math.floor(idleMs * 0.6))) : 0,
+          minInputIdleMs: !forceTest && mode === 'ui_send' ? inputIdleMs : 0,
+          draftProtect: autoCompactConfig.draftProtect !== false,
           targetTokens,
           otherTokens,
           anyOtherBusy,
         });
+
+        if (res.deferred && res.reason === 'DEFERRED_OTHER_WINDOW' && i + 1 < dispatchList.length) {
+          continue;
+        }
+        break;
+      }
+      if (!res) {
+        return skipWith('ALREADY_TRIGGERED_FOR_TURN');
+      }
+    }
+
+    const activeWm = chosen?.wm || target;
+    const triggerReason = chosen?.triggerReason || 'threshold';
+
     if (!forceTest && res.deferred) {
       if (res.bumpK) {
         snoozeAutoCompact({ bumpK: res.bumpK });
       }
       autoCompactConfig.lastTriggeredStatus = `静默挂起: ${res.message}`;
-      autoCompactConfig.lastSkipReason = res.reason || 'DEFERRED';
-      autoCompactConfig.lastSkipAt = now;
-      saveAutoCompactConfig(autoCompactConfig);
-      try { autoCompactConfigMtime = statSync(AUTO_COMPACT_PATH).mtimeMs; } catch {}
+      recordSkip(res.reason || 'DEFERRED', res.message || '');
       return { skipped: true, deferred: true, reason: res.reason, message: res.message };
     }
+
+    let sendOk = Boolean(res.ok);
+    let finalReason = res.reason;
+    let finalMessage = res.message;
+    if (!forceTest && mode === 'ui_send' && sendOk && autoCompactConfig.verifyCompactSend !== false && tPath) {
+      const verified = await waitForTranscriptUpdate(tPath, beforeSize, beforeMtime, 2500);
+      if (verified) {
+        finalReason = 'SENT_KEYS_VERIFIED';
+        runtimeDiagnostics.unverifiedRetryUntil = 0;
+        runtimeDiagnostics.lastUnverifiedConvId = '';
+      } else {
+        sendOk = false;
+        finalReason = 'SENT_UNVERIFIED';
+        finalMessage = '已发送按键但 2.5s 内未检测到会话触发压缩，30s 后允许重试';
+        runtimeDiagnostics.unverifiedRetryUntil = Date.now() + 30000;
+        runtimeDiagnostics.lastUnverifiedConvId = activeWm?.convId || '';
+      }
+    }
+
     const entry = {
       ts: now,
-      convId: target?.convId || 'manual-test',
-      convTitle: target?.convTitle || '手动测试',
-      contextTotal: target?.contextTotal || 0,
+      convId: activeWm?.convId || 'manual-test',
+      convTitle: activeWm?.convTitle || '手动测试',
+      contextTotal: activeWm?.contextTotal || 0,
       thresholdTokens: triggerReason === 'idle_ttl' ? idleGuard.minTokens : thresholdTokens,
       mode,
       triggerReason,
-      ok: Boolean(res.ok),
-      reason: res.reason,
-      message: triggerReason === 'idle_ttl' ? `[闲置防过期] ${res.message}` : res.message,
+      ok: sendOk,
+      reason: finalReason,
+      message: triggerReason === 'idle_ttl' ? `[闲置防过期] ${finalMessage}` : finalMessage,
       isTest: forceTest,
     };
     if (!forceTest) {
       autoCompactConfig.lastTriggeredAt = now;
       autoCompactConfig.lastTriggeredConvId = entry.convId;
       autoCompactConfig.lastSkipReason = '';
-      if (res.ok && target?.lastEventTs) {
-        autoCompactConfig.lastTriggeredEventTs = target.lastEventTs;
+      runtimeDiagnostics.lastSkipReason = '';
+      runtimeDiagnostics.lastSkipMessage = '';
+      if (sendOk && activeWm?.lastEventTs) {
+        autoCompactConfig.lastTriggeredEventTs = activeWm.lastEventTs;
       }
-      if (res.reason === 'TOAST_DISMISSED' || res.reason === 'TOAST_TIMEOUT') {
+      if (finalReason === 'TOAST_DISMISSED' || finalReason === 'TOAST_TIMEOUT') {
         autoCompactConfig.snoozedUntil = now + cooldownMs;
       }
-      if (res.ok && autoCompactConfig.thresholdMode === 'manual_next') {
+      if (sendOk && autoCompactConfig.thresholdMode === 'manual_next') {
         autoCompactConfig.thresholdMode = 'auto';
       }
     }
-    autoCompactConfig.lastTriggeredStatus = `${res.ok ? '成功' : '未触发'}: ${res.message}`;
-    autoCompactConfig.history = [entry, ...(autoCompactConfig.history || [])].slice(0, 20);
+    autoCompactConfig.lastTriggeredStatus = `${sendOk ? '成功' : '未触发'}: ${finalMessage}`;
+    autoCompactConfig.history = [entry, ...(autoCompactConfig.history || [])].slice(0, 30);
     saveAutoCompactConfig(autoCompactConfig);
-    try { autoCompactConfigMtime = statSync(AUTO_COMPACT_PATH).mtimeMs; } catch {}
     return entry;
   } finally {
     autoCompactRunning = false;
@@ -2181,14 +2422,138 @@ function readHandoffAuditHistory(limit = 12) {
   }
 }
 
+function buildLiveDiagnosis(cfg, target, eff, idleGuard, diag, now = Date.now()) {
+  const mode = VALID_MODES.has(cfg.mode) ? cfg.mode : 'auto_handoff';
+  const modeLabels = {
+    ui_send: ['前台自动发送 /compact', 'Foreground Auto-Send /compact'],
+    toast_confirm: ['弹窗确认压缩', 'Toast Confirm'],
+    hook_block: ['硬拦截暂停', 'Hard Block'],
+    auto_handoff: ['无侵入自动接力', 'Non-Intrusive Auto-Handoff'],
+  };
+  const [modeLabelZh, modeLabelEn] = modeLabels[mode] || modeLabels.auto_handoff;
+  const idleSec = Math.max(2, Number(cfg.idleSeconds) || 20);
+  const cooldownSec = Math.max(15, Number(cfg.cooldownSeconds) || 60);
+
+  const mk = (code, severity, titleZh, titleEn, detailZh, detailEn, nextEligibleInSec = 0) => ({
+    code,
+    severity,
+    titleZh,
+    titleEn,
+    detailZh,
+    detailEn,
+    nextEligibleInSec: Math.max(0, Math.round(nextEligibleInSec)),
+    mode,
+    modeLabelZh,
+    modeLabelEn,
+  });
+
+  if (!cfg.enabled) {
+    return mk('DISABLED', 'info', '自动压缩已关闭', 'Auto-Compact Disabled', '开关处于关闭状态，仅作监控统计。', 'Toggle is off; monitoring only.');
+  }
+  if (mode === 'auto_handoff' || mode === 'hook_block') {
+    const thK = eff.effectiveK;
+    return mk(
+      'HANDLED_BY_HOOK',
+      'info',
+      mode === 'auto_handoff' ? `Hook 自动接力就绪 (≥${thK}K)` : `Hook 硬拦截就绪 (≥${thK}K)`,
+      mode === 'auto_handoff' ? `Hook Auto-Handoff Ready (≥${thK}K)` : `Hook Hard-Block Ready (≥${thK}K)`,
+      mode === 'auto_handoff'
+        ? `仅在下一轮调用且上下文 ≥ ${thK}K 时由 PreInvocation Hook 接管。`
+        : `仅在下一轮调用且上下文 ≥ ${thK}K 时暂停并提示发送 /compact。`,
+      mode === 'auto_handoff'
+        ? `PreInvocation hook triggers handoff on next turn once context ≥ ${thK}K.`
+        : `PreInvocation hook blocks next turn once context ≥ ${thK}K.`
+    );
+  }
+  if (!target) {
+    return mk('NO_ACTIVE_SESSION', 'info', '暂无活跃会话', 'No Active Session', '最近暂无可监控的对话记录。', 'No recent conversation events detected.');
+  }
+  if (target.lastEventType === 'CHECKPOINT') {
+    return mk('ALREADY_COMPACTED', 'ok', '刚完成压缩', 'Just Compacted', `会话 [${target.convTitle}] 刚执行 CHECKPOINT，等待后续对话。`, `Session "${target.convTitle}" just completed a CHECKPOINT.`);
+  }
+  const snoozeLeft = Math.max(0, Math.ceil(((cfg.snoozedUntil || 0) - now) / 1000));
+  if (snoozeLeft > 0) {
+    return mk('SNOOZED', 'warn', `暂延冷却 (${snoozeLeft}s)`, `Snoozed (${snoozeLeft}s)`, `已手动延后触发，剩余 ${snoozeLeft} 秒。`, `Manually snoozed; ${snoozeLeft}s remaining.`, snoozeLeft);
+  }
+  const cdLeft = Math.max(0, Math.ceil(((cfg.lastTriggeredAt || 0) + cooldownSec * 1000 - now) / 1000));
+  if (cdLeft > 0) {
+    return mk('COOLDOWN', 'info', `冷却保护中 (${cdLeft}s)`, `Cooldown (${cdLeft}s)`, `距上次触发不足 ${cooldownSec}s，${cdLeft} 秒后解除冷却。`, `Cooling down (${cdLeft}s remaining of ${cooldownSec}s).`, cdLeft);
+  }
+  const curK = fmtKShort(target.contextTotal);
+  const thK = `${eff.effectiveK}K`;
+  const overThreshold = target.contextTotal >= eff.effectiveTokens;
+  const elapsedSec = Math.max(0, Math.floor((now - (target.lastEventTs || now)) / 1000));
+  const idleTtlReady = Boolean(!overThreshold && idleGuard.enabled && target.contextTotal >= idleGuard.minTokens && elapsedSec >= idleGuard.resetMin * 60);
+
+  if (!overThreshold && !idleTtlReady) {
+    return mk(
+      'BELOW_THRESHOLD',
+      'ok',
+      `未达阈值 (${curK} / ${thK})`,
+      `Below Threshold (${curK} / ${thK})`,
+      `当前占用 ${curK}，距触发阈值 ${thK} 还差 ${fmtKShort(eff.effectiveTokens - target.contextTotal)}。`,
+      `Currently ${curK} / ${thK}; ${fmtKShort(eff.effectiveTokens - target.contextTotal)} remaining.`
+    );
+  }
+  if (target.agentBusy) {
+    return mk(
+      'AGENT_WORKING',
+      'warn',
+      '模型回复中，等待空闲',
+      'Agent Working',
+      `已达阈值 (${curK} / ${thK})，等当前回合彻底结束后自动处理。`,
+      `Threshold reached (${curK} / ${thK}); waiting for current turn to finish.`
+    );
+  }
+  if (elapsedSec < idleSec) {
+    const leftSec = Math.max(1, idleSec - elapsedSec);
+    return mk(
+      'WAITING_IDLE',
+      'warn',
+      `等待空闲倒计时 ${leftSec}s`,
+      `Idle Countdown ${leftSec}s`,
+      `已达阈值 (${curK} / ${thK})，已静默 ${elapsedSec}s / 需满 ${idleSec}s，预计 ${leftSec} 秒后发送。`,
+      `Threshold reached (${curK} / ${thK}); idle ${elapsedSec}s / ${idleSec}s required (${leftSec}s left).`,
+      leftSec
+    );
+  }
+  if (now < (diag.unverifiedRetryUntil || 0) && target.convId === diag.lastUnverifiedConvId) {
+    const retryLeft = Math.max(1, Math.ceil((diag.unverifiedRetryUntil - now) / 1000));
+    return mk('RETRY_BACKOFF', 'warn', `待重试 (${retryLeft}s)`, `Retry Backoff (${retryLeft}s)`, `上次按键后未检测到压缩生效，将在 ${retryLeft} 秒后重新尝试。`, `Previous send was unverified; retrying in ${retryLeft}s.`, retryLeft);
+  }
+
+  const skipRecent = diag.lastSkipAt && now - diag.lastSkipAt < 15000 ? diag.lastSkipReason : '';
+  const deferredMap = {
+    DEFERRED_NOT_FOREGROUND: ['挂起：窗口不在前台', 'Deferred: Not Foreground', 'Antigravity 不在当前前台窗口，切回后立即发送。', 'Antigravity is not the foreground window; will send once focused.'],
+    DEFERRED_DASHBOARD_TAB: ['挂起：停留在面板页', 'Deferred: Dashboard Active', '请切回左侧或主对话窗口后自动发送。', 'Dashboard tab is focused; switch back to chat to send.'],
+    DEFERRED_OTHER_WINDOW: ['挂起：前台为其他会话', 'Deferred: Other Session Focused', '前台窗口对应其他会话，避免误发已暂缓。', 'Another session is focused; deferred to avoid wrong window.'],
+    DEFERRED_USER_ACTIVE: ['顺延：检测到键鼠输入', 'Deferred: User Typing/Active', `距上次键鼠操作不足 ${cfg.inputIdleSeconds || 12}s，停手后自动发送。`, `Waiting for ${cfg.inputIdleSeconds || 12}s keyboard/mouse idle before sending.`],
+    DEFERRED_DRAFT_PRESENT: ['草稿保护：输入框有未发送内容', 'Draft Protected: Input Non-Empty', '检测到聊天输入框有未发送文字，清空或发送后再自动压缩。', 'Chat input contains unsent text; deferred so your draft is never overwritten.'],
+    DEFERRED_NO_CHAT_INPUT: ['挂起：焦点不在聊天输入框', 'Deferred: Focus Not in Chat', '未定位到空闲聊天输入框（焦点可能在编辑器或终端）。', 'Could not safely focus chat input; deferred to prevent misdirected keys.'],
+  };
+  if (skipRecent && deferredMap[skipRecent]) {
+    const [tz, te, dz, de] = deferredMap[skipRecent];
+    return mk(skipRecent, 'warn', tz, te, diag.lastSkipMessage || dz, de);
+  }
+
+  return mk(
+    'READY_TO_TRIGGER',
+    'warn',
+    `就绪：即将执行 (${curK} / ${thK})`,
+    `Ready to Trigger (${curK} / ${thK})`,
+    `已满足所有前置条件，后台轮询将在几秒内自动执行。`,
+    `All preconditions satisfied; triggering on next poll.`
+  );
+}
+
 function getAutoCompactStatus() {
   syncAutoCompactConfigFromDisk();
-  const target = getLatestActiveWatermark();
+  const now = Date.now();
+  const target = getLatestActiveWatermark(2 * 60 * 60 * 1000);
   const eff = resolveEffectiveThreshold(target);
   const idleGuard = resolveEffectiveIdleGuard(eff.effectiveK);
   const thresholdTokens = eff.effectiveTokens;
-  const now = Date.now();
-  const cooldownMs = Math.max(15, Number(autoCompactConfig.cooldownSeconds) || 120) * 1000;
+  const cooldownMs = Math.max(15, Number(autoCompactConfig.cooldownSeconds) || 60) * 1000;
   const cooldownLeftSec = Math.max(0, Math.ceil(((autoCompactConfig.lastTriggeredAt || 0) + cooldownMs - now) / 1000));
   const snoozeLeftSec = Math.max(0, Math.ceil(((autoCompactConfig.snoozedUntil || 0) - now) / 1000));
   const overThreshold = Boolean(
@@ -2197,6 +2562,7 @@ function getAutoCompactStatus() {
     target.lastEventType !== 'CHECKPOINT' &&
     target.contextTotal >= thresholdTokens
   );
+  const liveDiagnosis = buildLiveDiagnosis(autoCompactConfig, target, eff, idleGuard, runtimeDiagnostics, now);
   return {
     config: autoCompactConfig,
     thresholdTokens,
@@ -2209,6 +2575,8 @@ function getAutoCompactStatus() {
     cooldownLeftSec,
     snoozeLeftSec,
     activeTarget: target,
+    liveDiagnosis,
+    runtimeDiagnostics: { ...runtimeDiagnostics },
     handoffAudit: readHandoffAuditHistory(12),
     needsManualAlert: overThreshold,
     showToastPrompt: Boolean(overThreshold && !target?.agentBusy && snoozeLeftSec === 0 && autoCompactConfig.mode === 'toast_confirm'),
@@ -2629,6 +2997,18 @@ function cleanUpdateErr(err, timeoutLabel = 'timed out') {
 
 let pluginUpdateInFlight = false;
 
+async function execGit(args, opts = {}) {
+  let res = await execFileAsync('git', args, opts);
+  if (
+    !res.ok &&
+    process.platform === 'win32' &&
+    /SEC_E_UNTRUSTED_ROOT|schannel|certificate/i.test(`${res.stderr} ${res.error}`)
+  ) {
+    res = await execFileAsync('git', ['-c', 'http.sslBackend=openssl', ...args], opts);
+  }
+  return res;
+}
+
 export async function checkPluginUpdate() {
   const info = getPluginInfo();
   const errors = [];
@@ -2666,7 +3046,7 @@ export async function checkPluginUpdate() {
     const gitArgs = info.isGitRepo
       ? ['-C', PLUGIN_ROOT, 'ls-remote', '--tags', '--refs', 'origin']
       : ['ls-remote', '--tags', '--refs', PLUGIN_GIT_URL];
-    const gitRes = await execFileAsync('git', gitArgs, { timeout: 10000 });
+    const gitRes = await execGit(gitArgs, { timeout: 10000 });
     if (gitRes.ok) {
       let best = '';
       for (const rawLine of gitRes.stdout.split(/\r?\n/)) {
@@ -2787,8 +3167,7 @@ export async function applyPluginUpdate() {
     const mcpPkgPath = join(mcpDir, 'package.json');
     const beforePkg = existsSync(mcpPkgPath) ? readFileSync(mcpPkgPath, 'utf-8') : '';
 
-    const pullRes = await execFileAsync(
-      'git',
+    const pullRes = await execGit(
       ['-C', PLUGIN_ROOT, 'pull', '--ff-only', 'origin', 'main'],
       { timeout: 45000 }
     );
@@ -2854,7 +3233,7 @@ export async function applyPluginUpdate() {
   }
 }
 
-const ALLOWED_EXTERNAL_URL_RE = /^https:\/\/github\.com\/(?:rtk-ai\/rtk|FableFatale\/antigravity-context-monitor)(?:\/[A-Za-z0-9._~/-]*)?$/;
+const ALLOWED_EXTERNAL_URL_RE = /^https:\/\/github\.com\/(?:rtk-ai\/rtk|hhh111h\/antigravity-context-monitor|FableFatale\/antigravity-context-monitor)(?:\/[A-Za-z0-9._~/-]*)?$/;
 
 export function validateAllowedExternalUrl(rawUrl) {
   const raw = String(rawUrl || '').trim();
@@ -2934,10 +3313,13 @@ export function updateAutoCompactConfig(body = {}) {
     autoCompactConfig.thresholdK = Math.max(50, Math.min(500, Number(body.thresholdK) || 180));
     if (autoCompactConfig.thresholdMode === 'manual_next') autoCompactConfig.manualSetAt = Date.now();
   }
-  if (body.idleSeconds !== undefined) autoCompactConfig.idleSeconds = Math.max(2, Math.min(600, Number(body.idleSeconds) || 120));
-  if (body.cooldownSeconds !== undefined) autoCompactConfig.cooldownSeconds = Math.max(15, Math.min(3600, Number(body.cooldownSeconds) || 120));
+  if (body.idleSeconds !== undefined) autoCompactConfig.idleSeconds = Math.max(2, Math.min(600, Number(body.idleSeconds) || 20));
+  if (body.cooldownSeconds !== undefined) autoCompactConfig.cooldownSeconds = Math.max(15, Math.min(3600, Number(body.cooldownSeconds) || 60));
+  if (body.inputIdleSeconds !== undefined) autoCompactConfig.inputIdleSeconds = Math.max(5, Math.min(60, Number(body.inputIdleSeconds) || 12));
   if (VALID_MODES.has(body.mode)) autoCompactConfig.mode = body.mode;
   if (VALID_SEND_KEYS.has(body.sendKey)) autoCompactConfig.sendKey = body.sendKey;
+  if (typeof body.draftProtect === 'boolean') autoCompactConfig.draftProtect = body.draftProtect;
+  if (typeof body.verifyCompactSend === 'boolean') autoCompactConfig.verifyCompactSend = body.verifyCompactSend;
   if (typeof body.subagentOffload === 'boolean') autoCompactConfig.subagentOffload = body.subagentOffload;
   if (typeof body.postCompactLedger === 'boolean') autoCompactConfig.postCompactLedger = body.postCompactLedger;
   if (typeof body.handoffArchiveOld === 'boolean') autoCompactConfig.handoffArchiveOld = body.handoffArchiveOld;
@@ -2964,8 +3346,9 @@ export function updateAutoCompactConfig(body = {}) {
     }
   }
   autoCompactConfig.snoozedUntil = 0;
-  saveAutoCompactConfig(autoCompactConfig);
-  try { autoCompactConfigMtime = statSync(AUTO_COMPACT_PATH).mtimeMs; } catch {}
+  runtimeDiagnostics.unverifiedRetryUntil = 0;
+  runtimeDiagnostics.lastUnverifiedConvId = '';
+  saveAutoCompactConfig(autoCompactConfig, { forceUserWrite: true });
   return getAutoCompactStatus();
 }
 

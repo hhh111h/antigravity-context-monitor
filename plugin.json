@@ -1,15 +1,15 @@
 {
   "name": "context-monitor",
   "displayName": "Context & Cache Monitor",
-  "version": "1.8.29",
-  "description": "Antigravity left-sidebar MCP App, sidecar dashboard & PreInvocation context-guard hook for Gemini context compaction (CHECKPOINT), prefix cache hit rate, dynamic threshold advice, and Toast/Auto-Compact automation.",
+  "version": "1.9.0",
+  "description": "Antigravity left-sidebar MCP App, sidecar dashboard & PreInvocation context-guard hook for Gemini context compaction (CHECKPOINT), prefix cache hit rate, dynamic threshold advice, and hardened draft-safe Auto-Compact automation.",
   "logo": "assets/logo.svg",
   "author": {
-    "name": "FableFatale",
-    "url": "https://github.com/FableFatale"
+    "name": "hhh111h (forked from FableFatale)",
+    "url": "https://github.com/hhh111h"
   },
-  "homepage": "https://github.com/FableFatale/antigravity-context-monitor",
-  "repository": "https://github.com/FableFatale/antigravity-context-monitor",
+  "homepage": "https://github.com/hhh111h/antigravity-context-monitor",
+  "repository": "https://github.com/hhh111h/antigravity-context-monitor",
   "suggestedPrompts": [
     "Open the Context & Cache Monitor dashboard to inspect current context usage and cache hit rate",
     "Analyze recent cache drops and CHECKPOINT compactions, then sync recommended thresholds",

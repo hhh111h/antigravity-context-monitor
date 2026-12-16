@@ -1,7 +1,8 @@
 import { execFileSync, execSync } from 'node:child_process';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { readJsonSafe, writeJsonAtomic } from '../lib/atomic-json.mjs';
 
 const APP_DATA = process.env.ANTIGRAVITY_APP_DATA_DIR || join(homedir(), '.gemini', 'antigravity');
 const PLUGIN_DATA_DIR = join(APP_DATA, 'plugin_data', 'context-monitor');
@@ -9,13 +10,9 @@ const AUTO_COMPACT_PATH = join(PLUGIN_DATA_DIR, 'auto-compact.json');
 const AUDIT_LOG_PATH = join(PLUGIN_DATA_DIR, 'handoff-audit.jsonl');
 
 function getPostHandoffCommand() {
-  try {
-    if (!existsSync(AUTO_COMPACT_PATH)) return '';
-    const cfg = JSON.parse(readFileSync(AUTO_COMPACT_PATH, 'utf-8'));
-    return typeof cfg?.postHandoffCommand === 'string' ? cfg.postHandoffCommand.trim() : '';
-  } catch {
-    return '';
-  }
+  const res = readJsonSafe(AUTO_COMPACT_PATH, { retries: 3, retryDelayMs: 20 });
+  if (!res.ok || !res.exists || !res.data) return '';
+  return typeof res.data?.postHandoffCommand === 'string' ? res.data.postHandoffCommand.trim() : '';
 }
 
 function runPostHandoffAudit(record) {
@@ -65,9 +62,9 @@ function runPostHandoffAudit(record) {
 
 function recordAutoHandoffHistory({ convId, convTitle, contextTotal, newConvId, archiveOld, ok, reason, message }) {
   try {
-    if (!existsSync(AUTO_COMPACT_PATH)) return false;
-    const cfg = JSON.parse(readFileSync(AUTO_COMPACT_PATH, 'utf-8'));
-    if (!cfg || typeof cfg !== 'object') return false;
+    const res = readJsonSafe(AUTO_COMPACT_PATH, { retries: 4, retryDelayMs: 25 });
+    if (!res.ok || !res.exists || !res.data || typeof res.data !== 'object') return false;
+    const cfg = res.data;
     const now = Date.now();
     const effectiveK = cfg.thresholdMode === 'auto'
       ? (Number(cfg.effectiveThresholdK) || Number(cfg.thresholdK) || 180)
@@ -94,9 +91,8 @@ function recordAutoHandoffHistory({ convId, convTitle, contextTotal, newConvId, 
     if (ok && cfg.thresholdMode === 'manual_next') {
       cfg.thresholdMode = 'auto';
     }
-    cfg.history = [entry, ...(Array.isArray(cfg.history) ? cfg.history : [])].slice(0, 20);
-    writeFileSync(AUTO_COMPACT_PATH, JSON.stringify(cfg, null, 2), 'utf-8');
-    return true;
+    cfg.history = [entry, ...(Array.isArray(cfg.history) ? cfg.history : [])].slice(0, 30);
+    return writeJsonAtomic(AUTO_COMPACT_PATH, cfg, { retries: 5, retryDelayMs: 25 }).ok;
   } catch {
     return false;
   }

@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, openSync, readFileSync, readSync, closeSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, openSync, readFileSync, readSync, closeSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { readJsonSafe, writeJsonAtomic } from '../lib/atomic-json.mjs';
 
 const APP_DATA = process.env.ANTIGRAVITY_APP_DATA_DIR || join(homedir(), '.gemini', 'antigravity');
 const PLUGIN_DATA = process.env.PLUGIN_DATA || join(APP_DATA, 'plugin_data', 'context-monitor');
@@ -16,17 +17,14 @@ function readStdin() {
 }
 
 function loadJson(path, fallback) {
-  try {
-    if (existsSync(path)) return JSON.parse(readFileSync(path, 'utf-8'));
-  } catch {}
+  const res = readJsonSafe(path, { retries: 4, retryDelayMs: 20 });
+  if (res.ok && res.exists && res.data !== null) return res.data;
+  if (res.ok && !res.exists) return fallback;
   return fallback;
 }
 
 function saveJson(path, data) {
-  try {
-    mkdirSync(PLUGIN_DATA, { recursive: true });
-    writeFileSync(path, JSON.stringify(data, null, 2), 'utf-8');
-  } catch {}
+  writeJsonAtomic(path, data, { retries: 4, retryDelayMs: 20 });
 }
 
 function readTail(filePath, maxBytes = 256 * 1024) {
@@ -266,16 +264,24 @@ function main() {
     return;
   }
 
-  const cfg = loadJson(CONFIG_PATH, {
-    enabled: true,
-    thresholdMode: 'auto',
-    thresholdK: 180,
-    effectiveThresholdK: 180,
-    mode: 'auto_handoff',
-    subagentOffload: true,
-    postCompactLedger: true,
-    handoffArchiveOld: true,
-  });
+  const cfgRes = readJsonSafe(CONFIG_PATH, { retries: 4, retryDelayMs: 25 });
+  if (!cfgRes.ok) {
+    // Config exists but could not be parsed after retries — fail safe (no-op) rather than defaulting to auto_handoff
+    process.stdout.write('{}');
+    return;
+  }
+  const cfg = (cfgRes.exists && cfgRes.data && typeof cfgRes.data === 'object')
+    ? cfgRes.data
+    : {
+        enabled: true,
+        thresholdMode: 'auto',
+        thresholdK: 180,
+        effectiveThresholdK: 180,
+        mode: 'auto_handoff',
+        subagentOffload: true,
+        postCompactLedger: true,
+        handoffArchiveOld: true,
+      };
   if (!cfg.enabled) {
     process.stdout.write('{}');
     return;
@@ -472,26 +478,29 @@ function main() {
       state[convId] = convState;
       saveJson(STATE_PATH, state);
 
-      const diskCfg = loadJson(CONFIG_PATH, { ...cfg });
-      const blockMsg = `Context ${curStr} / ${thStr} (${pct}%), paused next invocation until /compact`;
-      const entry = {
-        ts: now,
-        convId,
-        convTitle: String(payload.conversationTitle || convId.slice(0, 8)),
-        contextTotal: snap.contextTotal,
-        thresholdTokens,
-        mode: 'hook_block',
-        triggerReason: 'threshold',
-        ok: true,
-        reason: 'HOOK_BLOCKED',
-        message: blockMsg,
-        isTest: false,
-      };
-      diskCfg.lastTriggeredAt = now;
-      diskCfg.lastTriggeredConvId = convId;
-      diskCfg.lastTriggeredStatus = `已拦截: ${blockMsg}`;
-      diskCfg.history = [entry, ...(Array.isArray(diskCfg.history) ? diskCfg.history : [])].slice(0, 20);
-      saveJson(CONFIG_PATH, diskCfg);
+      const diskCfgRes = readJsonSafe(CONFIG_PATH, { retries: 4, retryDelayMs: 20 });
+      if (diskCfgRes.ok && diskCfgRes.exists && diskCfgRes.data && typeof diskCfgRes.data === 'object') {
+        const diskCfg = diskCfgRes.data;
+        const blockMsg = `Context ${curStr} / ${thStr} (${pct}%), paused next invocation until /compact`;
+        const entry = {
+          ts: now,
+          convId,
+          convTitle: String(payload.conversationTitle || convId.slice(0, 8)),
+          contextTotal: snap.contextTotal,
+          thresholdTokens,
+          mode: 'hook_block',
+          triggerReason: 'threshold',
+          ok: true,
+          reason: 'HOOK_BLOCKED',
+          message: blockMsg,
+          isTest: false,
+        };
+        diskCfg.lastTriggeredAt = now;
+        diskCfg.lastTriggeredConvId = convId;
+        diskCfg.lastTriggeredStatus = `已拦截: ${blockMsg}`;
+        diskCfg.history = [entry, ...(Array.isArray(diskCfg.history) ? diskCfg.history : [])].slice(0, 20);
+        writeJsonAtomic(CONFIG_PATH, diskCfg);
+      }
     }
 
     const out = {
