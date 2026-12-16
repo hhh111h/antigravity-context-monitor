@@ -179,3 +179,53 @@ test('getActiveCandidateWatermarks and selectActiveWatermark scan >8 conversatio
   });
   assert.equal(picked?.convTitle, 'Session 10');
 });
+
+test('single-window title check blocks wrong conversation and matches exact conversation', async () => {
+  let capturedArgs = [];
+  await runPowerShellCompact('ui_send', null, {
+    platform: 'win32',
+    requireForeground: true,
+    targetTitle: '插件',
+    targetTokens: ['插件'],
+    otherTokens: ['新开a股', '新开'],
+    _execFile: (cmd, args, opts, cb) => {
+      capturedArgs = args;
+      cb(null, JSON.stringify({ ok: true }), '');
+    },
+  });
+  const encIdx = capturedArgs.indexOf('-EncodedCommand');
+  assert.notEqual(encIdx, -1);
+  const decoded = Buffer.from(capturedArgs[encIdx + 1], 'base64').toString('utf16le');
+  assert.equal(decoded.includes('if ($procs.Count -gt 1)'), false);
+  assert.equal(decoded.includes('DEFERRED_WRONG_CONVERSATION'), true);
+  assert.equal(decoded.includes('$winConvPart'), true);
+  assert.equal(decoded.includes("'插件'"), true);
+
+  // Extract the exact title-matching snippet and run a dry evaluation in PowerShell
+  const start = decoded.indexOf('$fgTitle = [string]$proc.MainWindowTitle');
+  const end = decoded.indexOf('$inputIdleMs = [Win32]::GetInputIdleMs()');
+  assert.notEqual(start, -1);
+  assert.notEqual(end, -1);
+  const snippet = decoded.slice(start, end);
+
+  const runMatch = (fgTitle) => {
+    const ps = [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+      `$proc = [PSCustomObject]@{ MainWindowTitle = '${fgTitle.replace(/'/g, "''")}' }`,
+      '$procs = @($proc)',
+      snippet,
+      '@{ ok = $true; reason = "MATCHED" } | ConvertTo-Json -Compress',
+    ].join('\r\n');
+    const b64 = Buffer.from(ps, 'utf16le').toString('base64');
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-EncodedCommand', b64], { encoding: 'utf8' });
+    return JSON.parse(out.trim().split(/\r?\n/).pop());
+  };
+
+  const mismatch = runMatch('新开A股账户 - 1 - Antigravity');
+  assert.equal(mismatch.deferred, true);
+  assert.equal(mismatch.reason, 'DEFERRED_WRONG_CONVERSATION');
+
+  const exact = runMatch('插件 - 1 - Antigravity');
+  assert.equal(exact.ok, true);
+  assert.equal(exact.reason, 'MATCHED');
+});

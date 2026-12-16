@@ -1064,6 +1064,7 @@ const runtimeDiagnostics = {
   lastSkipMessage: '',
   unverifiedRetryUntil: 0,
   lastUnverifiedConvId: '',
+  unverifiedAttempts: {},
 };
 
 function syncAutoCompactConfigFromDisk(force = false) {
@@ -1174,6 +1175,9 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
   const keepClipboard = Boolean(options.keepClipboard);
   const targetTokens = Array.isArray(options.targetTokens) ? options.targetTokens : [];
   const otherTokens = Array.isArray(options.otherTokens) ? options.otherTokens : [];
+  const targetTitle = String(options.targetTitle || '').trim();
+  const safeTargetTitleLower = targetTitle.toLowerCase().replace(/'/g, "''");
+  const safeTargetTitleDisplay = targetTitle.replace(/'/g, "''");
   const anyOtherBusy = Boolean(options.anyOtherBusy);
   const sendKey = VALID_SEND_KEYS.has(options.sendKey)
     ? options.sendKey
@@ -1254,18 +1258,25 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
             '  @{ ok = $false; deferred = $true; reason = "DEFERRED_DASHBOARD_TAB"; message = "当前停留在 Context & Cache 全屏面板页，待切回聊天会话页后自动发送" } | ConvertTo-Json -Compress',
             '  exit 0',
             '}',
-            'if ($procs.Count -gt 1) {',
-            '  $fgLower = ([string]$proc.MainWindowTitle).ToLower()',
+            '$fgTitle = [string]$proc.MainWindowTitle',
+            '$fgLower = $fgTitle.ToLower()',
+            "$winConvPart = ($fgTitle -replace '\\s*(?:-\\s*\\d+)?\\s*-\\s*Antigravity\\s*$', '').Trim().ToLower()",
+            "$winConvPrefix = $winConvPart.TrimEnd('.')",
+            `  $tTitleLower = '${safeTargetTitleLower}'`,
+            `  $tTitleDisplay = '${safeTargetTitleDisplay}'`,
             `  $tToks = ${psArr(targetTokens)}`,
             `  $oToks = ${psArr(otherTokens)}`,
             '  $tScore = 0; foreach ($k in $tToks) { if ($k -and $fgLower.Contains($k)) { $tScore++ } }',
             '  $oScore = 0; foreach ($k in $oToks) { if ($k -and $fgLower.Contains($k)) { $oScore++ } }',
+            '  $exactMatch = ($tTitleLower.Length -ge 1) -and (($winConvPart -eq $tTitleLower) -or ($tTitleLower.Length -ge 2 -and $fgLower.Contains($tTitleLower)) -or ($winConvPrefix.Length -ge 2 -and $tTitleLower.StartsWith($winConvPrefix)))',
+            '  $hasTargetHint = ($tTitleLower.Length -gt 0) -or ($tToks.Count -gt 0)',
+            '  $tMatched = $exactMatch -or ($tScore -gt 0)',
             `  $otherBusy = ${anyOtherBusy ? '$true' : '$false'}`,
-            '  if (($oScore -gt $tScore) -or ($otherBusy -and $tScore -eq 0)) {',
-            '    @{ ok = $false; deferred = $true; reason = "DEFERRED_OTHER_WINDOW"; message = ("前台窗口 [" + $proc.MainWindowTitle + "] 属于其他会话，已静默挂起避免误发") } | ConvertTo-Json -Compress',
+            '  if (($oScore -gt $tScore -and (-not $exactMatch)) -or ($hasTargetHint -and (-not $tMatched)) -or ($procs.Count -gt 1 -and $otherBusy -and (-not $tMatched))) {',
+            '    $dispName = if ($tTitleDisplay) { $tTitleDisplay } else { "目标会话" }',
+            '    @{ ok = $false; deferred = $true; reason = "DEFERRED_WRONG_CONVERSATION"; message = ("前台对话 [" + $fgTitle + "] 与超阈值会话 [" + $dispName + "] 不匹配，已静默挂起避免误发") } | ConvertTo-Json -Compress',
             '    exit 0',
             '  }',
-            '}',
             `$inputIdleMs = [Win32]::GetInputIdleMs()`,
             `if ($inputIdleMs -lt ${minInputIdleMs}) {`,
             '  @{ ok = $false; deferred = $true; reason = "DEFERRED_USER_ACTIVE"; message = ("检测到键鼠正在输入 (" + [int]($inputIdleMs / 1000) + "s)，已静默顺延") } | ConvertTo-Json -Compress',
@@ -2105,6 +2116,7 @@ async function triggerCompactNow(source = 'manual_toast') {
 async function evaluateAutoCompact(forceTest = false) {
   syncAutoCompactConfigFromDisk();
   if (autoCompactRunning) return { skipped: true, reason: 'BUSY' };
+  await refreshConvServiceAsync();
   const now = Date.now();
   const maxIdleWindowMs = forceTest ? 0 : 2 * 60 * 60 * 1000;
   const allConvs = getAllConversations();
@@ -2236,6 +2248,7 @@ async function evaluateAutoCompact(forceTest = false) {
     let tPath = null;
     let beforeSize = 0;
     let beforeMtime = 0;
+    let otherSnapshots = [];
 
     if (mode === 'hook_block') {
       res = {
@@ -2293,16 +2306,38 @@ async function evaluateAutoCompact(forceTest = false) {
           } catch {}
         }
 
+        otherSnapshots = !forceTest && mode === 'ui_send' && wm?.convId
+          ? allConvs
+              .slice(0, 12)
+              .filter((c) => c.id !== wm.convId)
+              .map((c) => {
+                const p = getTranscriptPath(c.id);
+                if (!p || !existsSync(p)) return null;
+                try {
+                  const st = statSync(p);
+                  return { id: c.id, path: p, size: st.size, mtimeMs: st.mtimeMs };
+                } catch {
+                  return null;
+                }
+              })
+              .filter(Boolean)
+          : [];
+
         res = await runPlatformCompact(mode, toastMeta, {
           requireForeground: !forceTest && mode === 'ui_send',
           minInputIdleMs: !forceTest && mode === 'ui_send' ? inputIdleMs : 0,
           draftProtect: autoCompactConfig.draftProtect !== false,
+          targetTitle: wm?.convTitle || '',
           targetTokens,
           otherTokens,
           anyOtherBusy,
         });
 
-        if (res.deferred && res.reason === 'DEFERRED_OTHER_WINDOW' && i + 1 < dispatchList.length) {
+        if (
+          res.deferred &&
+          (res.reason === 'DEFERRED_OTHER_WINDOW' || res.reason === 'DEFERRED_WRONG_CONVERSATION') &&
+          i + 1 < dispatchList.length
+        ) {
           continue;
         }
         break;
@@ -2327,18 +2362,49 @@ async function evaluateAutoCompact(forceTest = false) {
     let sendOk = Boolean(res.ok);
     let finalReason = res.reason;
     let finalMessage = res.message;
+    let lockTurnOnFail = false;
+    const turnKey = `${activeWm?.convId || ''}:${activeWm?.lastEventTs || 0}`;
     if (!forceTest && mode === 'ui_send' && sendOk && autoCompactConfig.verifyCompactSend !== false && tPath) {
-      const verified = await waitForTranscriptUpdate(tPath, beforeSize, beforeMtime, 2500);
+      const verified = await waitForTranscriptUpdate(tPath, beforeSize, beforeMtime, 5000);
       if (verified) {
         finalReason = 'SENT_KEYS_VERIFIED';
         runtimeDiagnostics.unverifiedRetryUntil = 0;
         runtimeDiagnostics.lastUnverifiedConvId = '';
+        delete runtimeDiagnostics.unverifiedAttempts[turnKey];
       } else {
         sendOk = false;
-        finalReason = 'SENT_UNVERIFIED';
-        finalMessage = '已发送按键但 2.5s 内未检测到会话触发压缩，30s 后允许重试';
-        runtimeDiagnostics.unverifiedRetryUntil = Date.now() + 30000;
-        runtimeDiagnostics.lastUnverifiedConvId = activeWm?.convId || '';
+        const misfiredOther = otherSnapshots.find((s) => {
+          try {
+            const st = statSync(s.path);
+            if (st.size <= s.size && st.mtimeMs <= s.mtimeMs) return false;
+            const tail = readFileSync(s.path, 'utf-8').slice(-4096);
+            return tail.includes('/compact') || tail.includes('"CHECKPOINT"');
+          } catch {
+            return false;
+          }
+        });
+        if (misfiredOther) {
+          lockTurnOnFail = true;
+          finalReason = 'MISFIRED_OTHER_CONV';
+          finalMessage = `检测到按键落入其他会话 (${misfiredOther.id.slice(0, 8)})，已立即锁定本轮并停止重试`;
+          runtimeDiagnostics.unverifiedRetryUntil = 0;
+          runtimeDiagnostics.lastUnverifiedConvId = '';
+        } else {
+          const attempts = (runtimeDiagnostics.unverifiedAttempts[turnKey] || 0) + 1;
+          runtimeDiagnostics.unverifiedAttempts[turnKey] = attempts;
+          if (attempts >= 2) {
+            lockTurnOnFail = true;
+            finalReason = 'SENT_UNVERIFIED_LOCKED';
+            finalMessage = '连续 2 次未检测到压缩生效，已锁定本轮防止重复发送';
+            runtimeDiagnostics.unverifiedRetryUntil = 0;
+            runtimeDiagnostics.lastUnverifiedConvId = '';
+          } else {
+            finalReason = 'SENT_UNVERIFIED';
+            finalMessage = '已发送按键但 5s 内未检测到触发，90s 后最多重试 1 次';
+            runtimeDiagnostics.unverifiedRetryUntil = Date.now() + 90000;
+            runtimeDiagnostics.lastUnverifiedConvId = activeWm?.convId || '';
+          }
+        }
       }
     }
 
@@ -2361,7 +2427,10 @@ async function evaluateAutoCompact(forceTest = false) {
       autoCompactConfig.lastSkipReason = '';
       runtimeDiagnostics.lastSkipReason = '';
       runtimeDiagnostics.lastSkipMessage = '';
-      if (sendOk && activeWm?.lastEventTs) {
+      if (sendOk) {
+        delete runtimeDiagnostics.unverifiedAttempts[turnKey];
+      }
+      if ((sendOk || lockTurnOnFail) && activeWm?.lastEventTs) {
         autoCompactConfig.lastTriggeredEventTs = activeWm.lastEventTs;
       }
       if (finalReason === 'TOAST_DISMISSED' || finalReason === 'TOAST_TIMEOUT') {
@@ -2528,6 +2597,7 @@ function buildLiveDiagnosis(cfg, target, eff, idleGuard, diag, now = Date.now())
     DEFERRED_NOT_FOREGROUND: ['挂起：窗口不在前台', 'Deferred: Not Foreground', 'Antigravity 不在当前前台窗口，切回后立即发送。', 'Antigravity is not the foreground window; will send once focused.'],
     DEFERRED_DASHBOARD_TAB: ['挂起：停留在面板页', 'Deferred: Dashboard Active', '请切回左侧或主对话窗口后自动发送。', 'Dashboard tab is focused; switch back to chat to send.'],
     DEFERRED_OTHER_WINDOW: ['挂起：前台为其他会话', 'Deferred: Other Session Focused', '前台窗口对应其他会话，避免误发已暂缓。', 'Another session is focused; deferred to avoid wrong window.'],
+    DEFERRED_WRONG_CONVERSATION: ['挂起：当前在前台的是其他对话', 'Deferred: Different Conversation Active', '前台打开的并非超阈值会话，切回对应会话后再自动压缩。', 'Foreground window is on another conversation; will send once you switch back.'],
     DEFERRED_USER_ACTIVE: ['顺延：检测到键鼠输入', 'Deferred: User Typing/Active', `距上次键鼠操作不足 ${cfg.inputIdleSeconds || 12}s，停手后自动发送。`, `Waiting for ${cfg.inputIdleSeconds || 12}s keyboard/mouse idle before sending.`],
     DEFERRED_DRAFT_PRESENT: ['草稿保护：输入框有未发送内容', 'Draft Protected: Input Non-Empty', '检测到聊天输入框有未发送文字，清空或发送后再自动压缩。', 'Chat input contains unsent text; deferred so your draft is never overwritten.'],
     DEFERRED_NO_CHAT_INPUT: ['挂起：焦点不在聊天输入框', 'Deferred: Focus Not in Chat', '未定位到空闲聊天输入框（焦点可能在编辑器或终端）。', 'Could not safely focus chat input; deferred to prevent misdirected keys.'],
