@@ -141,6 +141,11 @@ test('runPowerShellCompact uses -EncodedCommand and includes UIA draft protectio
   assert.notEqual(encIdx, -1);
   const decoded = Buffer.from(capturedArgs[encIdx + 1], 'base64').toString('utf16le');
   assert.equal(decoded.includes('Get-UiaText'), true);
+  assert.equal(decoded.includes('Find-AgyChatInput'), true);
+  assert.equal(decoded.includes('ControlType]::ComboBox'), true);
+  assert.equal(decoded.includes('消息输入框'), true);
+  assert.equal(decoded.includes('地址栏'), true);
+  assert.equal(decoded.includes('ControlType]::Document'), false);
   assert.equal(decoded.includes('DEFERRED_DRAFT_PRESENT'), true);
   assert.equal(decoded.includes('DEFERRED_NO_CHAT_INPUT'), true);
   assert.equal(decoded.includes('12000'), true);
