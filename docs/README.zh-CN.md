@@ -22,20 +22,23 @@
 
 ---
 
-## v1.9.0 增强版核心升级（Fork 专属优化）
+## v1.9.0–v1.9.2 增强版核心升级（Fork 专属优化）
 
-本仓库在原版 `FableFatale/antigravity-context-monitor`（`v1.8.29`）基础上进行了针对性稳定性与体验重构，彻底解决 Windows 环境下“自动压缩不触发 / 误触发接力 / 覆盖草稿”等问题：
+本仓库在原版 `FableFatale/antigravity-context-monitor`（`v1.8.29`）基础上进行了针对性稳定性与体验重构，彻底解决 Windows 环境下“自动压缩不触发 / 误触发接力 / 覆盖草稿 / 跨会话误发”等问题：
 
-- **原子配置读写，彻底杜绝“幽灵接力 (`auto_handoff`)”与历史清零**：
-  - 新增 [lib/atomic-json.mjs](../lib/atomic-json.mjs)，统一采用「临时文件 + `renameSync` 重试」原子落盘，`readJsonSafe` 带重读重试并严格区分“文件不存在”与“并发读失败”。
-  - `hooks/context-guard.mjs` 遇到文件并发读取异常时**直接安全放行 `{}`**，绝不再静默回退成 `auto_handoff`。
-  - 轮询跳过状态仅更新内存诊断，不再每秒写盘 `auto-compact.json`；前端 `index.html` 在配置初始化完成前禁止覆盖提交默认值。
-- **Windows 中文编码零报错 (`PARSE_ERROR`)**：`runPowerShellCompact()` 改用 UTF-16LE `-EncodedCommand`（超长脚本自动回退带 UTF-8 BOM 的临时 `.ps1`），彻底修复中文 Windows 管道编码失败。
-- **UIAutomation 草稿保护与安全聚焦**：自动发送 `/compact`（`ui_send`）前先检查当前焦点及聊天输入框文本——若发现未发送草稿立即挂起保护（`DEFERRED_DRAFT_PRESENT`），不再把 `/compact` 拼进你打了一半的内容里；若焦点不在聊天区则安全聚焦聊天框或挂起（`DEFERRED_NO_CHAT_INPUT`），发送前二次复核键鼠静默。
-- **发送后生效验证与退避重试**：开启 `verifyCompactSend` 后，发送按键会监测 `transcript.jsonl` 最长 `2.5s`；若未检测到实际触发（`SENT_UNVERIFIED`），不会把本轮死锁，而是在 `30s` 后自动重试。
-- **多窗口 / 多会话匹配与更顺手的节奏**：顶层会话扫描上限由 8 个扩展至 **20 个**（2 小时活跃窗口），当前台属于另一个超阈值会话窗口时自动切换尝试；默认空闲等待调整为 **`20s`**（抽屉内置 `10s 极速` / `20s 推荐` / `60s 稳健` 一键预设）+ 可调键鼠静默保护（默认 `12s`）。
-- **实时中文诊断状态条**：仪表盘主卡片直接展示人类可读的当前状态与倒计时（如 `等待空闲倒计时 8s`、`草稿保护：输入框有未发送内容`），告别晦涩的 `Skip: SESSION_BUSY`。
-- **更新器兼容代理环境**：`checkPluginUpdate` / `applyPluginUpdate` 已指向本仓库，Windows 下遇到 `schannel` 证书拦截时自动切换 `-c http.sslBackend=openssl` 重试。
+- **v1.9.2 单窗口会话匹配与防重复发送**：
+  - 即使仅打开单个 Antigravity 窗口，也强制校验前台窗口标题是否匹配当前超阈值会话（`DEFERRED_WRONG_CONVERSATION`），避免在切换至其他对话时误发 `/compact`。
+  - 发送后校验窗口延长至 `5s`，新增跨会话误发检测（`MISFIRED_OTHER_CONV`）——若检测到按键落入其他会话立即锁定本轮并停止重试。
+  - 未验证重试退避调整为 `90s` 并限制最多重试 `1` 次（连续 2 次未生效后锁定本轮 `SENT_UNVERIFIED_LOCKED`），仪表盘同步补充对应中文/英文诊断状态。
+- **v1.9.1 Antigravity Windows UIA 输入框检测修复**：
+  - `Find-AgyChatInput` 适配 Antigravity 聊天输入框的 UIAutomation `ComboBox` + `Edit` 控件类型（排除地址栏/搜索/终端/命令面板），按名称与底部位置评分精确定位，不再误选浏览器或文档区。
+  - 修复 `Get-UiaText` 的 `ValuePattern` 草稿读取与零宽字符清理逻辑（`TextPattern` 排除与控件名称相同的占位符），并提升 `/` 斜杠命令提交的可靠性。
+- **v1.9.0 原子配置保护、中文编码与草稿防护**：
+  - **原子配置读写，彻底杜绝“幽灵接力 (`auto_handoff`)”与历史清零**：新增 [lib/atomic-json.mjs](../lib/atomic-json.mjs)，统一采用「临时文件 + `renameSync` 重试」原子落盘；`hooks/context-guard.mjs` 遇到并发读异常时直接安全放行 `{}`，轮询跳过状态仅更新内存诊断，前端加载完成前禁止覆盖提交默认值。
+  - **Windows 中文编码零报错 (`PARSE_ERROR`)**：`runPowerShellCompact()` 改用 UTF-16LE `-EncodedCommand`（超长脚本自动回退带 UTF-8 BOM 的临时 `.ps1`）。
+  - **UIAutomation 草稿保护与安全聚焦**：自动发送 `/compact`（`ui_send`）前检查输入框文本，有未发送草稿立即挂起（`DEFERRED_DRAFT_PRESENT`），焦点不在聊天区则安全聚焦或挂起（`DEFERRED_NO_CHAT_INPUT`），发送前二次复核键鼠静默。
+  - **多窗口扫描与更顺手的节奏**：顶层会话扫描上限由 8 个扩展至 **20 个**（2 小时活跃窗口）；默认空闲等待调整为 **`20s`**（`10s / 20s / 60s` 一键预设）+ 可调键鼠静默保护（默认 `12s`）。
+  - **实时中文诊断状态条 & 更新器兼容代理**：仪表盘直接展示中文状态与倒计时；Windows 下 `git` 更新遇 `schannel` 证书拦截时自动切换 `-c http.sslBackend=openssl` 重试。
 
 ---
 

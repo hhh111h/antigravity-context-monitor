@@ -22,15 +22,21 @@
 
 ---
 
-## v1.9.0 Fork Enhancements (hhh111h)
+## v1.9.0–v1.9.2 Fork Enhancements (hhh111h)
 
-Built on top of upstream `FableFatale/antigravity-context-monitor` (`v1.8.29`), this fork adds hardened Windows/UI-Send reliability and live diagnostics:
+Built on top of upstream `FableFatale/antigravity-context-monitor` (`v1.8.29`), this fork adds hardened Windows/UI-Send reliability, cross-conversation safety, and live diagnostics:
 
-- **Atomic Config Protection (`lib/atomic-json.mjs`)**: Uses temp-file + `renameSync` retries across sidecar and hooks, prevents transient read failures from falling back to `auto_handoff` or wiping `history`, stops skip-polling disk writes, and guards frontend settings saves until initial load finishes.
-- **Windows UTF-16LE `-EncodedCommand` PowerShell Execution**: Eliminates Chinese codepage (`PARSE_ERROR`) issues when triggering `/compact` or Desktop Toasts on Chinese Windows.
-- **UIAutomation Draft Protection & Smart Focus**: Checks the active chat input box before sending `/compact` (`DEFERRED_DRAFT_PRESENT`), avoids misdirected pastes when focus is outside chat (`DEFERRED_NO_CHAT_INPUT`), and includes a configurable keyboard/mouse grace window (`inputIdleSeconds`, default `12s`).
-- **Post-Send Verification & Retry Backoff**: Monitors `transcript.jsonl` for `2.5s` after sending keys (`verifyCompactSend`); unverified sends back off for `30s` and retry cleanly instead of locking the turn.
-- **Multi-Window Matching & Live Diagnostics**: Scans up to 20 top-level sessions (2h window) to pick the foreground over-threshold session, lowers default `idleSeconds` to `20s` (with `10s / 20s / 60s` presets), displays human-readable live status/countdowns in the dashboard, and adds automatic `http.sslBackend=openssl` fallback for Git update checks on Windows.
+- **v1.9.2 Unconditional Title Matching & Retry Cap**:
+  - Enforces foreground conversation title matching even when only a single Antigravity window is open (`DEFERRED_WRONG_CONVERSATION`), preventing `/compact` from firing into a different chat.
+  - Extends post-send verification to `5s`, adds cross-conversation misfire detection (`MISFIRED_OTHER_CONV`) to immediately lock the turn if keys land elsewhere, and backs off unverified sends for `90s` with a max of `1` retry before locking (`SENT_UNVERIFIED_LOCKED`).
+- **v1.9.1 Antigravity Windows UIA Input Detection**:
+  - Updates `Find-AgyChatInput` to target Antigravity's `ComboBox` + `Edit` chat input controls while excluding address bars, search boxes, terminals, and command palettes.
+  - Fixes `Get-UiaText` `ValuePattern` draft checking with zero-width character stripping (ignoring placeholder-equal `TextPattern` reads) and improves reliable slash-command submission.
+- **v1.9.0 Atomic Config Protection, Encoding & Draft Safety**:
+  - **Atomic Config Protection (`lib/atomic-json.mjs`)**: Temp-file + `renameSync` retries across sidecar and hooks; prevents transient read failures from falling back to `auto_handoff` or wiping `history`, stops skip-polling disk writes, and guards frontend settings saves until initial load finishes.
+  - **Windows UTF-16LE `-EncodedCommand` PowerShell Execution**: Eliminates Chinese codepage (`PARSE_ERROR`) issues when triggering `/compact` or Desktop Toasts on Chinese Windows.
+  - **UIAutomation Draft Protection & Smart Focus**: Checks the active chat input box before sending `/compact` (`DEFERRED_DRAFT_PRESENT`), avoids misdirected pastes when focus is outside chat (`DEFERRED_NO_CHAT_INPUT`), and enforces a configurable keyboard/mouse grace window (`inputIdleSeconds`, default `12s`).
+  - **Multi-Window Matching & Live Diagnostics**: Scans up to 20 top-level sessions (2h window), lowers default `idleSeconds` to `20s` (with `10s / 20s / 60s` presets), shows human-readable live status/countdowns, and adds automatic `http.sslBackend=openssl` fallback for Git update checks on Windows.
 
 ---
 

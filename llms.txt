@@ -7,9 +7,9 @@ This file follows the llms.txt convention and is written for AI agents (Antigrav
 ## Quick Install (Agent Executable Steps)
 
 1. Install this repository into Antigravity's plugin directory named `context-monitor` (either via `agy` CLI or `git clone`):
-   - Antigravity CLI: `agy plugin install https://github.com/FableFatale/antigravity-context-monitor`
-   - Windows (PowerShell): `git clone https://github.com/FableFatale/antigravity-context-monitor.git "$env:USERPROFILE\.gemini\config\plugins\context-monitor"`
-   - macOS / Linux: `git clone https://github.com/FableFatale/antigravity-context-monitor.git ~/.gemini/config/plugins/context-monitor`
+   - Antigravity CLI: `agy plugin install https://github.com/hhh111h/antigravity-context-monitor`
+   - Windows (PowerShell): `git clone https://github.com/hhh111h/antigravity-context-monitor.git "$env:USERPROFILE\.gemini\config\plugins\context-monitor"`
+   - macOS / Linux: `git clone https://github.com/hhh111h/antigravity-context-monitor.git ~/.gemini/config/plugins/context-monitor`
 2. Install MCP App dependencies (required if `<plugin_dir>/mcp/node_modules` is absent):
    - `cd <plugin_dir>/mcp && npm install --omit=dev`
 3. Enable `context-monitor` in Antigravity Customizations / Plugins (do NOT hand-edit `~/.gemini/config/config.json`).
@@ -66,8 +66,9 @@ User configuration in `<ANTIGRAVITY_DATA_DIR>/plugin_data/context-monitor/` is s
 
 ## Human Documentation
 
-- [README.md](README.md): English (Default)
-- [docs/README.zh-CN.md](docs/README.zh-CN.md): Simplified Chinese (简体中文)
+- [README.md](README.md): Simplified Chinese (Default / 简体中文)
+- [docs/README.en.md](docs/README.en.md): English
+- [docs/README.zh-CN.md](docs/README.zh-CN.md): Simplified Chinese (简体中文 mirror)
 - [docs/README.ja.md](docs/README.ja.md): Japanese (日本語)
 - [docs/README.fr.md](docs/README.fr.md): French (Français)
 - [docs/README.de.md](docs/README.de.md): German (Deutsch)

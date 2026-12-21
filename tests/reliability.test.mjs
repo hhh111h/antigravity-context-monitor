@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -185,9 +185,9 @@ test('single-window title check blocks wrong conversation and matches exact conv
   await runPowerShellCompact('ui_send', null, {
     platform: 'win32',
     requireForeground: true,
-    targetTitle: '插件',
-    targetTokens: ['插件'],
-    otherTokens: ['新开a股', '新开'],
+    targetTitle: 'Demo Chat',
+    targetTokens: ['demo chat'],
+    otherTokens: ['other chat', 'other'],
     _execFile: (cmd, args, opts, cb) => {
       capturedArgs = args;
       cb(null, JSON.stringify({ ok: true }), '');
@@ -199,7 +199,7 @@ test('single-window title check blocks wrong conversation and matches exact conv
   assert.equal(decoded.includes('if ($procs.Count -gt 1)'), false);
   assert.equal(decoded.includes('DEFERRED_WRONG_CONVERSATION'), true);
   assert.equal(decoded.includes('$winConvPart'), true);
-  assert.equal(decoded.includes("'插件'"), true);
+  assert.equal(decoded.includes("'demo chat'"), true);
 
   // Extract the exact title-matching snippet and run a dry evaluation in PowerShell
   const start = decoded.indexOf('$fgTitle = [string]$proc.MainWindowTitle');
@@ -221,11 +221,48 @@ test('single-window title check blocks wrong conversation and matches exact conv
     return JSON.parse(out.trim().split(/\r?\n/).pop());
   };
 
-  const mismatch = runMatch('新开A股账户 - 1 - Antigravity');
+  const mismatch = runMatch('Other Chat - 1 - Antigravity');
   assert.equal(mismatch.deferred, true);
   assert.equal(mismatch.reason, 'DEFERRED_WRONG_CONVERSATION');
 
-  const exact = runMatch('插件 - 1 - Antigravity');
+  const exact = runMatch('Demo Chat - 1 - Antigravity');
   assert.equal(exact.ok, true);
   assert.equal(exact.reason, 'MATCHED');
+});
+
+test('repository contains no hardcoded personal paths or secrets', () => {
+  const skippedDirs = new Set(['.git', 'node_modules']);
+  const skippedFiles = new Set(['package-lock.json']);
+  const textExts = new Set(['.mjs', '.js', '.json', '.md', '.html', '.txt']);
+  const patterns = [
+    /[A-Za-z]:\\Users\\(?!<user>|user|your|example|alice|bob|test)[^\\<%\s"'`]+\\/i,
+    /[D-Z]:\\[^\\<%\s"'`]+\\nodejs\\node\.exe/i,
+    /\b(?:gho_|ghp_|ghu_|github_pat_)[A-Za-z0-9_]+\b/,
+    /BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY/,
+  ];
+  const violations = [];
+
+  function walk(dir) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (skippedDirs.has(entry.name)) continue;
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else {
+        if (skippedFiles.has(entry.name)) continue;
+        const dot = entry.name.lastIndexOf('.');
+        const ext = dot >= 0 ? entry.name.slice(dot).toLowerCase() : '';
+        if (!textExts.has(ext)) continue;
+        const content = readFileSync(fullPath, 'utf8');
+        for (const pattern of patterns) {
+          if (pattern.test(content)) {
+            violations.push(`${fullPath.slice(PLUGIN_ROOT.length + 1)} matched ${pattern}`);
+          }
+        }
+      }
+    }
+  }
+
+  walk(PLUGIN_ROOT);
+  assert.deepEqual(violations, []);
 });
