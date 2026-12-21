@@ -22,10 +22,15 @@
 
 ---
 
-## v1.9.0–v1.9.2 增强版核心升级（Fork 专属优化）
+## v1.9.0–v1.9.3 增强版核心升级（Fork 专属优化）
 
 本仓库在原版 `FableFatale/antigravity-context-monitor`（`v1.8.29`）基础上进行了针对性稳定性与体验重构，彻底解决 Windows 环境下“自动压缩不触发 / 误触发接力 / 覆盖草稿 / 跨会话误发”等问题：
 
+- **v1.9.3 自动压缩可靠性彻底修复（SQLite 元数据兜底 + 单进程心跳协调 + 单次全候选标题匹配）**：
+  - 新增只读 SQLite `conversation_summaries.db` 缓存回退（`loadConvSummariesFromDb`），当 MCP 进程无 `ANTIGRAVITY_LS_ADDRESS` 时仍能获取正式对话标题、子代理标识、`not_fully_idle` 与工作区名称，解决重命名/接力会话无法匹配窗口标题的问题。
+  - 新增侧栏心跳文件协调（`sidecar-heartbeat.json`）与死进程锁回收：Sidecar 运行时 MCP 进程自动退让，彻底消除 `LOCKED_OTHER_PROCESS` 双进程锁竞争。
+  - 窗口标题解析支持剥离任意工作区后缀（如 `- study`、`- work`、`- 1`）与省略号截断，并通过 Base64 UTF-8 JSON 在**单次** PowerShell 调用内同时评分全部超阈值候选（移除 4 个上限），并按模型分别计算自动压缩阈值。
+  - 修复 UIA 草稿保护顺序（先定位 `消息输入框`，避免右侧面板 Webview 输入框误触发 `DEFERRED_DRAFT_PRESENT`）、修复测试触发误发到全屏仪表盘页（`NO_CHAT_INPUT_ON_DASHBOARD`），且未生效的手动复制不再写入 60s 冷却锁。
 - **v1.9.2 单窗口会话匹配与防重复发送**：
   - 即使仅打开单个 Antigravity 窗口，也强制校验前台窗口标题是否匹配当前超阈值会话（`DEFERRED_WRONG_CONVERSATION`），避免在切换至其他对话时误发 `/compact`。
   - 发送后校验窗口延长至 `5s`，新增跨会话误发检测（`MISFIRED_OTHER_CONV`）——若检测到按键落入其他会话立即锁定本轮并停止重试。

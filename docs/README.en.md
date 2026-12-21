@@ -22,10 +22,15 @@
 
 ---
 
-## v1.9.0–v1.9.2 Fork Enhancements (hhh111h)
+## v1.9.0–v1.9.3 Fork Enhancements (hhh111h)
 
 Built on top of upstream `FableFatale/antigravity-context-monitor` (`v1.8.29`), this fork adds hardened Windows/UI-Send reliability, cross-conversation safety, and live diagnostics:
 
+- **v1.9.3 Auto-Compact Reliability Fix (SQLite Fallback, Heartbeat Coordination & Single-Shot Matching)**:
+  - Adds a cached read-only `conversation_summaries.db` fallback (`loadConvSummariesFromDb`) so official conversation titles, subagent flags, `not_fully_idle` state, and workspace names are resolved even in processes without `ANTIGRAVITY_LS_ADDRESS` (e.g. `mcp/server.mjs`).
+  - Adds `sidecar-heartbeat.json` poller coordination and dead-PID lock reclamation so the MCP process yields when the sidecar is active, eliminating `LOCKED_OTHER_PROCESS` lock starvation.
+  - Parses arbitrary workspace suffixes (e.g. `- study`, `- work`, `- 1`) and ellipsis-truncated window titles, scores **all** eligible over-threshold candidates in a **single** PowerShell call via Base64 UTF-8 JSON (removing the 4-candidate cap), and computes auto thresholds per candidate model.
+  - Fixes UIA draft protection ordering (locates the chat input box first so unrelated webview editors never cause false `DEFERRED_DRAFT_PRESENT`), prevents non-foreground test triggers from typing into the full-page dashboard (`NO_CHAT_INPUT_ON_DASHBOARD`), and avoids applying the 60s cooldown when a manual trigger only copies to clipboard.
 - **v1.9.2 Unconditional Title Matching & Retry Cap**:
   - Enforces foreground conversation title matching even when only a single Antigravity window is open (`DEFERRED_WRONG_CONVERSATION`), preventing `/compact` from firing into a different chat.
   - Extends post-send verification to `5s`, adds cross-conversation misfire detection (`MISFIRED_OTHER_CONV`) to immediately lock the turn if keys land elsewhere, and backs off unverified sends for `90s` with a max of `1` retry before locking (`SENT_UNVERIFIED_LOCKED`).

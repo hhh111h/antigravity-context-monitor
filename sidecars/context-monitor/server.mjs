@@ -18,7 +18,9 @@ const PORT = Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) || 0;
 const APP_DATA = process.env.ANTIGRAVITY_APP_DATA_DIR || join(homedir(), '.gemini', 'antigravity');
 const BRAIN_DIR = join(APP_DATA, 'brain');
 const CONV_DB_DIR = join(APP_DATA, 'conversations');
+const CONV_SUMMARIES_DB_PATH = join(APP_DATA, 'conversation_summaries.db');
 const PLUGIN_DATA_DIR = join(APP_DATA, 'plugin_data', 'context-monitor');
+const SIDECAR_HEARTBEAT_PATH = join(PLUGIN_DATA_DIR, 'sidecar-heartbeat.json');
 const HANDOFF_AUDIT_PATH = join(PLUGIN_DATA_DIR, 'handoff-audit.jsonl');
 const PARSE_CACHE_PATH = join(PLUGIN_DATA_DIR, 'transcript-cache-v1.json');
 const PARSE_CACHE_VERSION = 2;
@@ -82,6 +84,96 @@ function scheduleSaveParseCache() {
 
 const CONV_SVC_TTL_MS = 10000;
 const CONV_DETAIL_TTL_MS = 60000;
+const CONV_SUMMARIES_TTL_MS = 5000;
+const convSummariesDbCache = {
+  dbPath: '',
+  checkedAt: 0,
+  mtimeMs: 0,
+  map: new Map(),
+};
+
+function extractWorkspaceNameFromUri(rawUri) {
+  const s = String(rawUri || '').trim();
+  if (!s) return '';
+  try {
+    let decoded = decodeURIComponent(s);
+    decoded = decoded.replace(/^file:\/+/i, '').replace(/[\\/]+$/, '');
+    const parts = decoded.split(/[\\/]+/).filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1] : '';
+  } catch {
+    return '';
+  }
+}
+
+export function loadConvSummariesFromDb(dbPath = CONV_SUMMARIES_DB_PATH, { force = false } = {}) {
+  const now = Date.now();
+  if (!dbPath || !existsSync(dbPath)) {
+    return new Map();
+  }
+  let mtimeMs = 0;
+  try {
+    mtimeMs = statSync(dbPath).mtimeMs;
+  } catch {
+    return new Map();
+  }
+  if (
+    !force &&
+    convSummariesDbCache.dbPath === dbPath &&
+    convSummariesDbCache.checkedAt > 0 &&
+    now - convSummariesDbCache.checkedAt < CONV_SUMMARIES_TTL_MS &&
+    convSummariesDbCache.mtimeMs === mtimeMs
+  ) {
+    return convSummariesDbCache.map;
+  }
+  const map = new Map();
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db
+      .prepare('SELECT conversation_id, title, parent_conversation_id, not_fully_idle, killed, workspace_uris FROM conversation_summaries')
+      .all();
+    for (const row of rows) {
+      const id = String(row?.conversation_id || '').trim();
+      if (!id) continue;
+      const parentConversationId = String(row?.parent_conversation_id || '').trim();
+      const workspaceNames = [];
+      if (row?.workspace_uris) {
+        try {
+          const parsedUris = typeof row.workspace_uris === 'string'
+            ? JSON.parse(row.workspace_uris)
+            : row.workspace_uris;
+          if (Array.isArray(parsedUris)) {
+            for (const u of parsedUris) {
+              const name = extractWorkspaceNameFromUri(u);
+              if (name && !workspaceNames.includes(name)) workspaceNames.push(name);
+            }
+          }
+        } catch {}
+      }
+      map.set(id, {
+        title: String(row?.title || '').trim(),
+        parentConversationId,
+        isSubagent: Boolean(parentConversationId),
+        notFullyIdle: Boolean(row?.not_fully_idle),
+        killed: Boolean(row?.killed),
+        workspaceNames,
+      });
+    }
+    convSummariesDbCache.dbPath = dbPath;
+    convSummariesDbCache.checkedAt = now;
+    convSummariesDbCache.mtimeMs = mtimeMs;
+    convSummariesDbCache.map = map;
+    return map;
+  } catch {
+    if (convSummariesDbCache.dbPath === dbPath && convSummariesDbCache.map.size > 0) {
+      return convSummariesDbCache.map;
+    }
+    return map;
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
+
 const convServiceCache = {
   available: false,
   inFlight: null,
@@ -569,6 +661,7 @@ function getAllConversations() {
   ensureParseCacheLoaded();
   refreshConvServiceAsync();
   if (!existsSync(BRAIN_DIR)) return [];
+  const dbSummaries = loadConvSummariesFromDb();
   const entries = readdirSync(BRAIN_DIR, { withFileTypes: true });
   const activeIds = new Set();
   const list = [];
@@ -578,18 +671,25 @@ function getAllConversations() {
     const parsed = parseConversation(entry.name);
     if (!parsed) continue;
     const lsMeta = convServiceCache.map.get(parsed.id) || convServiceCache.detailMap.get(parsed.id);
-    if (lsMeta) {
-      const officialTitle = lsMeta.title || lsMeta.summary;
+    const dbMeta = dbSummaries.get(parsed.id);
+    if (lsMeta || dbMeta) {
+      const officialTitle = (lsMeta?.title || dbMeta?.title || lsMeta?.summary || '').trim();
       if (officialTitle && officialTitle !== parsed.title) {
         parsed.title = officialTitle;
         for (const ev of parsed.events) ev.convTitle = officialTitle;
       }
-      parsed.lsRunState = lsMeta.runState || '';
-      parsed.lsArchived = Boolean(lsMeta.archived);
-      parsed.lsParentId = lsMeta.parentConversationId || '';
-      parsed.lsInteractive = Boolean(lsMeta.interactive);
-      parsed.lsIsSubagent = Boolean(lsMeta.isSubagent);
-      parsed.lsIsFork = Boolean(lsMeta.isFork);
+      parsed.lsRunState = lsMeta?.runState || '';
+      parsed.lsArchived = Boolean(lsMeta?.archived);
+      parsed.lsParentId = lsMeta?.parentConversationId || dbMeta?.parentConversationId || '';
+      parsed.lsInteractive = Boolean(lsMeta?.interactive);
+      parsed.lsIsSubagent = Boolean(
+        lsMeta?.isSubagent ||
+        dbMeta?.isSubagent ||
+        (!parsed.lsInteractive && parsed.lsParentId)
+      );
+      parsed.lsIsFork = Boolean(lsMeta?.isFork);
+      parsed.dbNotFullyIdle = Boolean(dbMeta?.notFullyIdle);
+      parsed.workspaceNames = Array.isArray(dbMeta?.workspaceNames) ? dbMeta.workspaceNames : [];
     }
     list.push(parsed);
   }
@@ -1065,6 +1165,8 @@ const runtimeDiagnostics = {
   unverifiedRetryUntil: 0,
   lastUnverifiedConvId: '',
   unverifiedAttempts: {},
+  deferredUntil: 0,
+  lastCandidatesMtimeSig: 0,
 };
 
 function syncAutoCompactConfigFromDisk(force = false) {
@@ -1079,6 +1181,49 @@ function syncAutoCompactConfigFromDisk(force = false) {
       }
     }
   } catch {}
+}
+
+export function writeSidecarHeartbeat(heartbeatPath = SIDECAR_HEARTBEAT_PATH, pid = process.pid) {
+  try {
+    mkdirSync(dirname(heartbeatPath), { recursive: true });
+    return writeJsonAtomic(heartbeatPath, { pid, ts: Date.now() }, { retries: 2, retryDelayMs: 10 }).ok;
+  } catch {
+    return false;
+  }
+}
+
+export function clearSidecarHeartbeat(heartbeatPath = SIDECAR_HEARTBEAT_PATH, pid = process.pid) {
+  try {
+    const res = readJsonSafe(heartbeatPath, { retries: 1, retryDelayMs: 5 });
+    if (res.ok && res.exists && Number(res.data?.pid) === Number(pid)) {
+      unlinkSync(heartbeatPath);
+    }
+  } catch {}
+}
+
+function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function isSidecarPollerAlive(maxAgeMs = 15000, heartbeatPath = SIDECAR_HEARTBEAT_PATH) {
+  try {
+    const res = readJsonSafe(heartbeatPath, { retries: 1, retryDelayMs: 5 });
+    if (!res.ok || !res.exists || !res.data || typeof res.data !== 'object') return false;
+    const pid = Number(res.data.pid);
+    const ts = Number(res.data.ts);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+    if (!Number.isFinite(ts) || Date.now() - ts > maxAgeMs) return false;
+    return isPidAlive(pid);
+  } catch {
+    return false;
+  }
 }
 
 export function acquireCrossProcessLock(staleMs = 30000) {
@@ -1098,9 +1243,22 @@ export function acquireCrossProcessLock(staleMs = 30000) {
     } catch (err) {
       if (err && err.code === 'EEXIST') {
         if (attempt === 0) {
+          let shouldReclaim = false;
           try {
             const st = statSync(AUTO_COMPACT_LOCK_PATH);
             if (Date.now() - st.mtimeMs > staleMs) {
+              shouldReclaim = true;
+            } else {
+              try {
+                const raw = readFileSync(AUTO_COMPACT_LOCK_PATH, 'utf-8');
+                const parsed = JSON.parse(raw);
+                const lockPid = Number(parsed?.pid);
+                if (Number.isInteger(lockPid) && lockPid > 0 && !isPidAlive(lockPid)) {
+                  shouldReclaim = true;
+                }
+              } catch {}
+            }
+            if (shouldReclaim) {
               try { unlinkSync(AUTO_COMPACT_LOCK_PATH); } catch {}
               continue;
             }
@@ -1122,21 +1280,123 @@ export function releaseCrossProcessLock() {
   } catch {}
 }
 
-function extractTitleTokens(text) {
-  const s = String(text || '').toLowerCase();
+function stripHandoffPrefix(text) {
+  return String(text || '')
+    .trim()
+    .replace(/^\[(?:接力|已接力|handoff)\]\s*/i, '')
+    .trim();
+}
+
+export function extractTitleTokens(text) {
+  const s = stripHandoffPrefix(text).toLowerCase();
+  const stopWords = new Set([
+    'outside', 'project', 'antigravity', 'context', 'cache', 'model',
+    'auto', 'handoff', 'summary', 'conversation', '接力', '已接力',
+  ]);
   const tokens = new Set();
   for (const m of s.matchAll(/[a-z0-9]{4,}/g)) {
-    if (!['outside', 'project', 'antigravity', 'context', 'cache', 'model'].includes(m[0])) tokens.add(m[0]);
+    if (!stopWords.has(m[0])) tokens.add(m[0]);
   }
   const cjk = s.match(/[\u4e00-\u9fff]{2,}/g) || [];
   for (const seg of cjk) {
+    if (stopWords.has(seg)) continue;
     if (seg.length <= 6) {
       tokens.add(seg);
     } else {
-      for (let i = 0; i <= seg.length - 3; i += 2) tokens.add(seg.slice(i, i + 3));
+      for (let i = 0; i <= seg.length - 3; i += 2) {
+        const sub = seg.slice(i, i + 3);
+        if (!stopWords.has(sub)) tokens.add(sub);
+      }
     }
   }
   return [...tokens].slice(0, 14);
+}
+
+export function parseAntigravityWindowTitle(fgTitle) {
+  const raw = String(fgTitle || '').trim();
+  const noApp = raw.replace(/\s*[-–—]\s*Antigravity\s*$/i, '').trim();
+  const fullConvPart = noApp.toLowerCase();
+  const strippedConvPart = noApp.replace(/\s+-\s+[^-]+$/, '').trim().toLowerCase();
+  const trimEllipsis = (s) => s.replace(/(?:\.{2,}|…)+$/, '').trim();
+  return {
+    raw,
+    noApp,
+    fullConvPart,
+    strippedConvPart,
+    fullPrefix: trimEllipsis(fullConvPart),
+    strippedPrefix: trimEllipsis(strippedConvPart),
+  };
+}
+
+function scoreCandidateAgainstWindowTitle(parsed, cand) {
+  const rawTitle = String(cand?.title || '').trim();
+  const tLower = rawTitle.toLowerCase();
+  const cleanLower = stripHandoffPrefix(rawTitle).toLowerCase();
+  const tokens = Array.isArray(cand?.tokens) ? cand.tokens : extractTitleTokens(rawTitle);
+
+  const forms = [];
+  if (tLower) forms.push(tLower);
+  if (cleanLower && cleanLower !== tLower) forms.push(cleanLower);
+
+  let bestScore = 0;
+  for (const f of forms) {
+    if (f === parsed.strippedConvPart || f === parsed.fullConvPart) {
+      const sc = 1000 + f.length;
+      if (sc > bestScore) bestScore = sc;
+    } else if (
+      (parsed.strippedPrefix.length >= 2 && f.startsWith(parsed.strippedPrefix)) ||
+      (parsed.fullPrefix.length >= 2 && f.startsWith(parsed.fullPrefix)) ||
+      (f.length >= 2 && parsed.strippedConvPart.startsWith(f))
+    ) {
+      const matchLen = Math.min(f.length, Math.max(parsed.strippedPrefix.length, parsed.fullPrefix.length));
+      const sc = 800 + matchLen;
+      if (sc > bestScore) bestScore = sc;
+    } else if (
+      f.length >= 2 &&
+      (parsed.fullConvPart.includes(f) || parsed.strippedConvPart.includes(f))
+    ) {
+      const sc = 500 + f.length;
+      if (sc > bestScore) bestScore = sc;
+    }
+  }
+
+  if (bestScore === 0 && tokens.length > 0) {
+    let overlap = 0;
+    for (const k of tokens) {
+      if (k && parsed.fullConvPart.includes(String(k).toLowerCase())) overlap++;
+    }
+    if (overlap > 0) bestScore = overlap * 100;
+  }
+  return bestScore;
+}
+
+export function matchForegroundTitleToCandidates(fgTitle, eligibleCandidates = [], otherCandidates = []) {
+  const parsed = parseAntigravityWindowTitle(fgTitle);
+  let bestEligible = null;
+  let bestEligibleScore = 0;
+  for (const cand of eligibleCandidates || []) {
+    const score = scoreCandidateAgainstWindowTitle(parsed, cand);
+    if (score > bestEligibleScore) {
+      bestEligibleScore = score;
+      bestEligible = cand;
+    }
+  }
+  let bestOther = null;
+  let bestOtherScore = 0;
+  for (const cand of otherCandidates || []) {
+    const score = scoreCandidateAgainstWindowTitle(parsed, cand);
+    if (score > bestOtherScore) {
+      bestOtherScore = score;
+      bestOther = cand;
+    }
+  }
+  if (!bestEligible || bestEligibleScore <= 0) {
+    return { matched: null, score: 0, otherScore: bestOtherScore, reason: 'DEFERRED_WRONG_CONVERSATION' };
+  }
+  if (bestOther && bestOtherScore > bestEligibleScore) {
+    return { matched: null, score: bestEligibleScore, otherScore: bestOtherScore, other: bestOther, reason: 'DEFERRED_WRONG_CONVERSATION' };
+  }
+  return { matched: bestEligible, score: bestEligibleScore, otherScore: bestOtherScore, reason: 'MATCHED' };
 }
 
 export function formatPowerShellError(err, stderr = '') {
@@ -1176,14 +1436,43 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
   const targetTokens = Array.isArray(options.targetTokens) ? options.targetTokens : [];
   const otherTokens = Array.isArray(options.otherTokens) ? options.otherTokens : [];
   const targetTitle = String(options.targetTitle || '').trim();
-  const safeTargetTitleLower = targetTitle.toLowerCase().replace(/'/g, "''");
-  const safeTargetTitleDisplay = targetTitle.replace(/'/g, "''");
-  const anyOtherBusy = Boolean(options.anyOtherBusy);
+  const rawCandidates = Array.isArray(options.candidates) && options.candidates.length > 0
+    ? options.candidates
+    : (targetTitle || targetTokens.length > 0
+        ? [{ convId: String(options.targetConvId || ''), title: targetTitle, tokens: targetTokens }]
+        : []);
+  const normalizedCandidates = rawCandidates.map((c) => {
+    const title = String(c?.title || '').trim();
+    const tokens = Array.isArray(c?.tokens) ? c.tokens : extractTitleTokens(title);
+    return {
+      convId: String(c?.convId || ''),
+      title,
+      titleLower: title.toLowerCase(),
+      cleanLower: stripHandoffPrefix(title).toLowerCase(),
+      tokens: tokens.map((t) => String(t).toLowerCase()).filter(Boolean),
+    };
+  });
+  const rawOtherCandidates = Array.isArray(options.otherCandidates)
+    ? options.otherCandidates
+    : (otherTokens.length > 0 ? [{ convId: '', title: '', tokens: otherTokens }] : []);
+  const normalizedOtherCandidates = rawOtherCandidates.map((c) => {
+    const title = String(c?.title || '').trim();
+    const tokens = Array.isArray(c?.tokens) ? c.tokens : extractTitleTokens(title);
+    return {
+      convId: String(c?.convId || ''),
+      title,
+      titleLower: title.toLowerCase(),
+      cleanLower: stripHandoffPrefix(title).toLowerCase(),
+      tokens: tokens.map((t) => String(t).toLowerCase()).filter(Boolean),
+    };
+  });
+  const candJsonB64 = Buffer.from(JSON.stringify(normalizedCandidates), 'utf8').toString('base64');
+  const otherCandJsonB64 = Buffer.from(JSON.stringify(normalizedOtherCandidates), 'utf8').toString('base64');
+  const firstDispName = (normalizedCandidates[0]?.title || targetTitle || '目标会话').replace(/'/g, "''");
   const sendKey = VALID_SEND_KEYS.has(options.sendKey)
     ? options.sendKey
     : (VALID_SEND_KEYS.has(autoCompactConfig.sendKey) ? autoCompactConfig.sendKey : 'enter');
   const submitKeySeq = sendKey === 'ctrl_enter' ? '^{ENTER}' : '{ENTER}';
-  const psArr = (arr) => '@(' + arr.map((x) => `'${String(x).replace(/'/g, "''")}'`).join(',') + ')';
   return new Promise((resolve) => {
     const uiaHelpers = [
       'Add-Type -AssemblyName UIAutomationClient -ErrorAction SilentlyContinue',
@@ -1242,10 +1531,11 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
       '}',
       '$fg = [Win32]::GetForegroundWindow()',
       '$fgMatch = $procs | Where-Object { $_.MainWindowHandle -eq $fg } | Select-Object -First 1',
+      '$fgNonDash = if ($null -ne $fgMatch -and $fgMatch.MainWindowTitle -notmatch "^Context & Cache") { $fgMatch } else { $null }',
       '$chatMatch = $procs | Where-Object { $_.MainWindowTitle -notmatch "^Context & Cache" } | Select-Object -First 1',
-      '$proc = if ($null -ne $fgMatch) { $fgMatch } elseif ($null -ne $chatMatch) { $chatMatch } else { $procs[0] }',
       ...(requireForeground
         ? [
+            '$proc = if ($null -ne $fgMatch) { $fgMatch } elseif ($null -ne $chatMatch) { $chatMatch } else { $procs[0] }',
             '$fgPid = [uint32]0',
             '[Win32]::GetWindowThreadProcessId($fg, [ref]$fgPid) | Out-Null',
             '$fgProc = if ($fgPid -gt 0) { Get-Process -Id $fgPid -ErrorAction SilentlyContinue } else { $null }',
@@ -1259,53 +1549,68 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
             '  exit 0',
             '}',
             '$fgTitle = [string]$proc.MainWindowTitle',
-            '$fgLower = $fgTitle.ToLower()',
-            "$winConvPart = ($fgTitle -replace '\\s*(?:-\\s*\\d+)?\\s*-\\s*Antigravity\\s*$', '').Trim().ToLower()",
-            "$winConvPrefix = $winConvPart.TrimEnd('.')",
-            `  $tTitleLower = '${safeTargetTitleLower}'`,
-            `  $tTitleDisplay = '${safeTargetTitleDisplay}'`,
-            `  $tToks = ${psArr(targetTokens)}`,
-            `  $oToks = ${psArr(otherTokens)}`,
-            '  $tScore = 0; foreach ($k in $tToks) { if ($k -and $fgLower.Contains($k)) { $tScore++ } }',
-            '  $oScore = 0; foreach ($k in $oToks) { if ($k -and $fgLower.Contains($k)) { $oScore++ } }',
-            '  $exactMatch = ($tTitleLower.Length -ge 1) -and (($winConvPart -eq $tTitleLower) -or ($tTitleLower.Length -ge 2 -and $fgLower.Contains($tTitleLower)) -or ($winConvPrefix.Length -ge 2 -and $tTitleLower.StartsWith($winConvPrefix)))',
-            '  $hasTargetHint = ($tTitleLower.Length -gt 0) -or ($tToks.Count -gt 0)',
-            '  $tMatched = $exactMatch -or ($tScore -gt 0)',
-            `  $otherBusy = ${anyOtherBusy ? '$true' : '$false'}`,
-            '  if (($oScore -gt $tScore -and (-not $exactMatch)) -or ($hasTargetHint -and (-not $tMatched)) -or ($procs.Count -gt 1 -and $otherBusy -and (-not $tMatched))) {',
-            '    $dispName = if ($tTitleDisplay) { $tTitleDisplay } else { "目标会话" }',
-            '    @{ ok = $false; deferred = $true; reason = "DEFERRED_WRONG_CONVERSATION"; message = ("前台对话 [" + $fgTitle + "] 与超阈值会话 [" + $dispName + "] 不匹配，已静默挂起避免误发") } | ConvertTo-Json -Compress',
-            '    exit 0',
+            "$noApp = ($fgTitle -replace '\\s*[-–—]\\s*Antigravity\\s*$', '').Trim()",
+            '$fullConvPart = $noApp.ToLower()',
+            "$strippedConvPart = ($noApp -replace '\\s+\\-\\s+[^-]+$', '').Trim().ToLower()",
+            "$fullPrefix = ($fullConvPart -replace '(?:\\.{2,}|…)+$', '').Trim()",
+            "$strippedPrefix = ($strippedConvPart -replace '(?:\\.{2,}|…)+$', '').Trim()",
+            `$candJson = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${candJsonB64}'))`,
+            `$otherJson = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${otherCandJsonB64}'))`,
+            '$candsRaw = $candJson | ConvertFrom-Json',
+            '$cands = if ($null -eq $candsRaw) { @() } elseif ($candsRaw -is [System.Array]) { $candsRaw } else { @($candsRaw) }',
+            '$othersRaw = $otherJson | ConvertFrom-Json',
+            '$others = if ($null -eq $othersRaw) { @() } elseif ($othersRaw -is [System.Array]) { $othersRaw } else { @($othersRaw) }',
+            'function Score-AgyTitleCand($c) {',
+            '  if ($null -eq $c) { return 0 }',
+            '  $forms = @()',
+            '  $tl = [string]$c.titleLower',
+            '  $cl = [string]$c.cleanLower',
+            '  if ($tl.Length -gt 0) { $forms += $tl }',
+            '  if ($cl.Length -gt 0 -and $cl -ne $tl) { $forms += $cl }',
+            '  $best = 0',
+            '  foreach ($f in $forms) {',
+            '    if ($f -eq $strippedConvPart -or $f -eq $fullConvPart) {',
+            '      $sc = 1000 + $f.Length; if ($sc -gt $best) { $best = $sc }',
+            '    } elseif (($strippedPrefix.Length -ge 2 -and $f.StartsWith($strippedPrefix)) -or ($fullPrefix.Length -ge 2 -and $f.StartsWith($fullPrefix)) -or ($f.Length -ge 2 -and $strippedConvPart.StartsWith($f))) {',
+            '      $ml = [Math]::Min($f.Length, [Math]::Max($strippedPrefix.Length, $fullPrefix.Length))',
+            '      $sc = 800 + $ml; if ($sc -gt $best) { $best = $sc }',
+            '    } elseif ($f.Length -ge 2 -and ($fullConvPart.Contains($f) -or $strippedConvPart.Contains($f))) {',
+            '      $sc = 500 + $f.Length; if ($sc -gt $best) { $best = $sc }',
+            '    }',
             '  }',
-            `$inputIdleMs = [Win32]::GetInputIdleMs()`,
+            '  if ($best -eq 0 -and $null -ne $c.tokens) {',
+            '    $ov = 0',
+            '    foreach ($k in $c.tokens) { $ks = [string]$k; if ($ks -and $fullConvPart.Contains($ks)) { $ov++ } }',
+            '    if ($ov -gt 0) { $best = $ov * 100 }',
+            '  }',
+            '  return $best',
+            '}',
+            '$matchedConvId = ""',
+            '$matchedConvTitle = ""',
+            '$bestScore = 0',
+            '$bestOtherScore = 0',
+            'foreach ($c in $cands) { $sc = Score-AgyTitleCand $c; if ($sc -gt $bestScore) { $bestScore = $sc; $matchedConvId = [string]$c.convId; $matchedConvTitle = [string]$c.title } }',
+            'foreach ($o in $others) { $sc = Score-AgyTitleCand $o; if ($sc -gt $bestOtherScore) { $bestOtherScore = $sc } }',
+            'if (($cands.Count -gt 0 -and $bestScore -le 0) -or ($bestOtherScore -gt $bestScore)) {',
+            `  $dispName = if ($cands.Count -eq 1 -and $cands[0].title) { [string]$cands[0].title } elseif ($cands.Count -gt 1) { ("共 " + $cands.Count + " 个待压缩会话") } else { '${firstDispName}' }`,
+            '  @{ ok = $false; deferred = $true; reason = "DEFERRED_WRONG_CONVERSATION"; fgTitle = $fgTitle; message = ("前台对话 [" + $fgTitle + "] 与超阈值会话 [" + $dispName + "] 不匹配，已静默挂起避免误发") } | ConvertTo-Json -Compress',
+            '  exit 0',
+            '}',
+            '$inputIdleMs = [Win32]::GetInputIdleMs()',
             `if ($inputIdleMs -lt ${minInputIdleMs}) {`,
             '  @{ ok = $false; deferred = $true; reason = "DEFERRED_USER_ACTIVE"; message = ("检测到键鼠正在输入 (" + [int]($inputIdleMs / 1000) + "s)，已静默顺延") } | ConvertTo-Json -Compress',
             '  exit 0',
             '}',
             ...uiaHelpers,
             `$draftProtect = ${draftProtect ? '$true' : '$false'}`,
-            '$focusedEl = $null',
-            '$focusedIsInput = $false',
-            'try {',
-            '  $focusedEl = [System.Windows.Automation.AutomationElement]::FocusedElement',
-            '  if ($null -ne $focusedEl) {',
-            '    $fct = $focusedEl.Current.ControlType',
-            '    $fnm = [string]$focusedEl.Current.Name',
-            '    $focusedIsInput = (($fct -eq [System.Windows.Automation.ControlType]::ComboBox) -or ($fct -eq [System.Windows.Automation.ControlType]::Edit)) -and ($fnm -notmatch "地址栏|Address|Search|搜索|Filter|筛选|Terminal|终端|Access token|Password")',
-            '    if ($draftProtect -and $focusedIsInput) {',
-            '      $fTxt = Get-UiaText $focusedEl',
-            '      if ($fTxt.Length -gt 0 -and $fTxt -ne "/compact") {',
-            '        @{ ok = $false; deferred = $true; reason = "DEFERRED_DRAFT_PRESENT"; message = "检测到当前输入框有未发送草稿，已保护暂不发送 /compact" } | ConvertTo-Json -Compress',
-            '        exit 0',
-            '      }',
-            '    }',
-            '  }',
-            '} catch {}',
             '$chatEl = $null',
             'try {',
             '  $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)',
             '  $chatEl = Find-AgyChatInput $rootEl',
             '} catch {}',
+            '$focusedEl = $null',
+            '$focusedIsInput = $false',
+            'try { $focusedEl = [System.Windows.Automation.AutomationElement]::FocusedElement } catch {}',
             'if ($null -ne $chatEl) {',
             '  if ($draftProtect) {',
             '    $cTxt = Get-UiaText $chatEl',
@@ -1317,9 +1622,25 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
             '  $sameFocus = $false',
             '  if ($null -ne $focusedEl) { try { $sameFocus = [System.Windows.Automation.Automation]::Compare($focusedEl, $chatEl) } catch {} }',
             '  if (-not $sameFocus) { try { $chatEl.SetFocus(); Start-Sleep -Milliseconds 120 } catch {} }',
-            '} elseif (-not $focusedIsInput) {',
-            '  @{ ok = $false; deferred = $true; reason = "DEFERRED_NO_CHAT_INPUT"; message = "未定位到空闲聊天输入框（焦点不在聊天区），已静默挂起避免误发" } | ConvertTo-Json -Compress',
-            '  exit 0',
+            '} else {',
+            '  if ($null -ne $focusedEl) {',
+            '    try {',
+            '      $fct = $focusedEl.Current.ControlType',
+            '      $fnm = [string]$focusedEl.Current.Name',
+            '      $focusedIsInput = (($fct -eq [System.Windows.Automation.ControlType]::ComboBox) -or ($fct -eq [System.Windows.Automation.ControlType]::Edit)) -and ($fnm -notmatch "地址栏|Address|Search|搜索|Filter|筛选|Terminal|终端|Access token|Password")',
+            '      if ($draftProtect -and $focusedIsInput) {',
+            '        $fTxt = Get-UiaText $focusedEl',
+            '        if ($fTxt.Length -gt 0 -and $fTxt -ne "/compact") {',
+            '          @{ ok = $false; deferred = $true; reason = "DEFERRED_DRAFT_PRESENT"; message = "检测到当前输入框有未发送草稿，已保护暂不发送 /compact" } | ConvertTo-Json -Compress',
+            '          exit 0',
+            '        }',
+            '      }',
+            '    } catch {}',
+            '  }',
+            '  if (-not $focusedIsInput) {',
+            '    @{ ok = $false; deferred = $true; reason = "DEFERRED_NO_CHAT_INPUT"; message = "未定位到空闲聊天输入框（焦点不在聊天区），已静默挂起避免误发" } | ConvertTo-Json -Compress',
+            '    exit 0',
+            '  }',
             '}',
             '$preSendIdleMs = [Win32]::GetInputIdleMs()',
             'if ($preSendIdleMs -lt 2000) {',
@@ -1328,18 +1649,28 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
             '}',
           ]
         : [
+            '$matchedConvId = ""',
+            '$proc = if ($null -ne $fgNonDash) { $fgNonDash } elseif ($null -ne $chatMatch) { $chatMatch } elseif ($null -ne $fgMatch) { $fgMatch } else { $procs[0] }',
             '[Win32]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null',
             '[Win32]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null',
             'Start-Sleep -Milliseconds 180',
             ...uiaHelpers,
+            '$chatEl = $null',
             'try {',
             '  $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle)',
             '  $chatEl = Find-AgyChatInput $rootEl',
-            '  if ($null -ne $chatEl) {',
+            '} catch {}',
+            'if ($proc.MainWindowTitle -match "^Context & Cache" -and $null -eq $chatEl) {',
+            ...(keepClipboard ? ['  try { [System.Windows.Forms.Clipboard]::SetText("/compact") } catch {}'] : []),
+            '  @{ ok = $false; copiedOnly = $true; reason = "NO_CHAT_INPUT_ON_DASHBOARD"; message = "当前焦点在 Context & Cache 全屏面板页且无聊天输入框，请先切回聊天对话页再点击测试或压缩" } | ConvertTo-Json -Compress',
+            '  exit 0',
+            '}',
+            'if ($null -ne $chatEl) {',
+            '  try {',
             '    $chatEl.SetFocus()',
             '    Start-Sleep -Milliseconds 120',
-            '  }',
-            '} catch {}',
+            '  } catch {}',
+            '}',
           ]),
       '$oldClip = $null',
       'try { if ([System.Windows.Forms.Clipboard]::ContainsText()) { $oldClip = [System.Windows.Forms.Clipboard]::GetText() } } catch {}',
@@ -1462,7 +1793,7 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
         '  exit 0',
         '}',
         ...sendKeysLines,
-        '@{ ok = $true; reason = "TOAST_CONFIRMED_SENT"; message = ("已点击 Toast 确认，向窗口 [" + $proc.MainWindowTitle + "] 发送 /compact") } | ConvertTo-Json -Compress',
+        '@{ ok = $true; reason = "TOAST_CONFIRMED_SENT"; matchedConvId = $matchedConvId; message = ("已点击 Toast 确认，向窗口 [" + $proc.MainWindowTitle + "] 发送 /compact") } | ConvertTo-Json -Compress',
       ].join('\r\n');
     } else {
       psScript = [
@@ -1489,7 +1820,7 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
         '}',
         '"@',
         ...sendKeysLines,
-        '@{ ok = $true; reason = "SENT_KEYS"; message = ("已在前台空闲时静默向窗口 [" + $proc.MainWindowTitle + "] 发送 /compact") } | ConvertTo-Json -Compress',
+        '@{ ok = $true; reason = "SENT_KEYS"; matchedConvId = $matchedConvId; message = ("已在前台空闲时静默向窗口 [" + $proc.MainWindowTitle + "] 发送 /compact") } | ConvertTo-Json -Compress',
       ].join('\r\n');
     }
 
@@ -1807,7 +2138,7 @@ export function getActiveCandidateWatermarks(
     const hasAuthRunState = lsState === 'RUN_STATE_RUNNING' || lsState === 'RUN_STATE_CANCELLING' || lsState === 'RUN_STATE_IDLE';
     const agentBusy = hasAuthRunState
       ? (lsState === 'RUN_STATE_RUNNING' || lsState === 'RUN_STATE_CANCELLING')
-      : Boolean(c.transcriptBusy || hookBusy);
+      : Boolean(c.transcriptBusy || hookBusy || c.dbNotFullyIdle);
     const liveTokens = lastEv.liveContextTokens ?? lastEv.contextTotal;
     candidates.push({
       convId: c.id,
@@ -1822,6 +2153,7 @@ export function getActiveCandidateWatermarks(
       lastEventType: lastEv.type,
       lastCheckpointTs: lastCp?.ts || 0,
       mtimeMs: c.mtimeMs,
+      workspaceNames: Array.isArray(c.workspaceNames) ? c.workspaceNames : [],
     });
   }
   return candidates;
@@ -1851,22 +2183,16 @@ function getLatestActiveWatermark(maxIdleMs = 0, options = {}) {
   return selectActiveWatermark(getAllConversations(), loadHookState(), convServiceCache.map, Date.now(), maxIdleMs, options);
 }
 
-function computeAutoThresholdForTarget(target) {
-  const allConvs = getAllConversations();
-  const allEvs = [];
-  for (const c of allConvs) {
-    for (const e of c.events) allEvs.push(e);
-  }
-  const now = Date.now();
-  const model = target?.model && target.model !== 'unknown' ? target.model : '';
-  if (model) {
-    const modelEvs = allEvs.filter((e) => (e.model || 'unknown') === model);
+function computeAutoThresholdForModel(allEvs, model, now = Date.now()) {
+  const cleanModel = model && model !== 'unknown' ? model : '';
+  if (cleanModel) {
+    const modelEvs = allEvs.filter((e) => (e.model || 'unknown') === cleanModel);
     if (modelEvs.length >= 10) {
       const adv = computeThresholdAdvice(modelEvs);
       const k = Math.max(80, Math.round(adv.recommendedCompact / 1000));
       return {
         autoK: k,
-        basis: `自动按模型 ${model}（${modelEvs.length} 条记录）计算`,
+        basis: `自动按模型 ${cleanModel}（${modelEvs.length} 条记录）计算`,
         advice: adv,
       };
     }
@@ -1881,6 +2207,15 @@ function computeAutoThresholdForTarget(target) {
     basis: `自动按近期使用记录（${sampleEvs.length} 条）计算`,
     advice: adv,
   };
+}
+
+function computeAutoThresholdForTarget(target) {
+  const allConvs = getAllConversations();
+  const allEvs = [];
+  for (const c of allConvs) {
+    for (const e of c.events) allEvs.push(e);
+  }
+  return computeAutoThresholdForModel(allEvs, target?.model || '', Date.now());
 }
 
 function resolveEffectiveThreshold(target) {
@@ -2095,9 +2430,11 @@ async function triggerCompactNow(source = 'manual_toast') {
       message: finalMsg,
       isTest: false,
     };
-    autoCompactConfig.lastTriggeredAt = now;
     autoCompactConfig.lastTriggeredConvId = entry.convId;
-    if (verified && target?.lastEventTs) autoCompactConfig.lastTriggeredEventTs = target.lastEventTs;
+    if (verified) {
+      autoCompactConfig.lastTriggeredAt = now;
+      if (target?.lastEventTs) autoCompactConfig.lastTriggeredEventTs = target.lastEventTs;
+    }
     autoCompactConfig.snoozedUntil = 0;
     if (verified && autoCompactConfig.thresholdMode === 'manual_next') {
       autoCompactConfig.thresholdMode = 'auto';
@@ -2120,8 +2457,18 @@ async function evaluateAutoCompact(forceTest = false) {
   const now = Date.now();
   const maxIdleWindowMs = forceTest ? 0 : 2 * 60 * 60 * 1000;
   const allConvs = getAllConversations();
+  const allEvs = [];
+  for (const c of allConvs) {
+    for (const e of c.events) allEvs.push(e);
+  }
   const hookStateNow = loadHookState();
   const allCandidates = getActiveCandidateWatermarks(allConvs, hookStateNow, convServiceCache.map, now, maxIdleWindowMs);
+  const candidatesMtimeSig = allCandidates.reduce((m, wm) => Math.max(m, Number(wm.mtimeMs) || 0), 0);
+  if (candidatesMtimeSig !== runtimeDiagnostics.lastCandidatesMtimeSig) {
+    runtimeDiagnostics.lastCandidatesMtimeSig = candidatesMtimeSig;
+    runtimeDiagnostics.deferredUntil = 0;
+  }
+
   const hintThresholdTokens = (Number(autoCompactConfig.effectiveThresholdK) || Number(autoCompactConfig.thresholdK) || 180) * 1000;
   let target = forceTest
     ? (allCandidates[0] || null)
@@ -2135,17 +2482,35 @@ async function evaluateAutoCompact(forceTest = false) {
   const inputIdleMs = Math.max(5, Math.min(60, Number(autoCompactConfig.inputIdleSeconds) || 12)) * 1000;
   const mode = VALID_MODES.has(autoCompactConfig.mode) ? autoCompactConfig.mode : 'auto_handoff';
 
-  const recordSkip = (reason, message = '') => {
+  const modelThresholdCache = new Map();
+  const getThresholdTokensForWm = (wm) => {
+    const tMode = VALID_THRESHOLD_MODES.has(autoCompactConfig.thresholdMode)
+      ? autoCompactConfig.thresholdMode
+      : 'auto';
+    if (tMode !== 'auto') {
+      return Math.max(50, Number(autoCompactConfig.thresholdK) || eff.effectiveK) * 1000;
+    }
+    const modelKey = wm?.model && wm.model !== 'unknown' ? wm.model : '__default__';
+    if (!modelThresholdCache.has(modelKey)) {
+      const info = computeAutoThresholdForModel(allEvs, wm?.model || '', now);
+      modelThresholdCache.set(modelKey, Math.max(50, info.autoK) * 1000);
+    }
+    return modelThresholdCache.get(modelKey);
+  };
+
+  const recordSkip = (reason, message = '', { persist = true } = {}) => {
     if (forceTest || !reason) return;
     runtimeDiagnostics.lastEvaluatedAt = now;
     runtimeDiagnostics.lastSkipReason = reason;
     runtimeDiagnostics.lastSkipAt = now;
     if (message) runtimeDiagnostics.lastSkipMessage = message;
-    autoCompactConfig.lastSkipReason = reason;
-    autoCompactConfig.lastSkipAt = now;
+    if (persist) {
+      autoCompactConfig.lastSkipReason = reason;
+      autoCompactConfig.lastSkipAt = now;
+    }
   };
-  const skipWith = (reason, message = '') => {
-    recordSkip(reason, message);
+  const skipWith = (reason, message = '', opts = {}) => {
+    recordSkip(reason, message, opts);
     return { skipped: true, reason, ...(message ? { message } : {}) };
   };
 
@@ -2156,8 +2521,12 @@ async function evaluateAutoCompact(forceTest = false) {
     if (!target) return skipWith('NO_ACTIVE_SESSION');
     if (now < (autoCompactConfig.snoozedUntil || 0)) return skipWith('SNOOZED');
     if (now - (autoCompactConfig.lastTriggeredAt || 0) < cooldownMs) return skipWith('COOLDOWN');
-    if (now < (runtimeDiagnostics.unverifiedRetryUntil || 0) && target.convId === runtimeDiagnostics.lastUnverifiedConvId) {
-      return skipWith('RETRY_BACKOFF');
+    if (mode === 'ui_send' && now < (runtimeDiagnostics.deferredUntil || 0)) {
+      return skipWith(
+        runtimeDiagnostics.lastSkipReason || 'DEFERRED_BACKOFF',
+        runtimeDiagnostics.lastSkipMessage || '',
+        { persist: false }
+      );
     }
 
     if (mode === 'ui_send') {
@@ -2173,19 +2542,25 @@ async function evaluateAutoCompact(forceTest = false) {
         if (now < (runtimeDiagnostics.unverifiedRetryUntil || 0) && wm.convId === runtimeDiagnostics.lastUnverifiedConvId) {
           continue;
         }
-        const overThresh = wm.contextTotal >= thresholdTokens;
+        const wmThresholdTokens = getThresholdTokensForWm(wm);
+        const overThresh = wm.contextTotal >= wmThresholdTokens;
         const elapsed = now - wm.lastEventTs;
+        const wmIdleMinTokens = Math.max(50, Math.min(400, Math.round(((wmThresholdTokens / 1000) * 0.65) / 10) * 10)) * 1000;
+        const effectiveIdleMinTokens = idleGuard.mode === 'manual' ? idleGuard.minTokens : wmIdleMinTokens;
         const idleTtlReady = Boolean(
           !overThresh &&
           idleGuard.enabled &&
-          wm.contextTotal >= idleGuard.minTokens &&
+          wm.contextTotal >= effectiveIdleMinTokens &&
           elapsed >= idleGuard.resetMs &&
           idleGuard.recentTriggersCount < idleGuard.maxPerHour
         );
         if (!overThresh && !idleTtlReady) continue;
         if (wm.agentBusy || elapsed < idleMs) continue;
-        dispatchList.push({ wm, triggerReason: idleTtlReady ? 'idle_ttl' : 'threshold' });
-        if (dispatchList.length >= 4) break;
+        dispatchList.push({
+          wm,
+          triggerReason: idleTtlReady ? 'idle_ttl' : 'threshold',
+          thresholdTokens: idleTtlReady ? effectiveIdleMinTokens : wmThresholdTokens,
+        });
       }
       if (dispatchList.length > 0) {
         target = dispatchList[0].wm;
@@ -2193,6 +2568,9 @@ async function evaluateAutoCompact(forceTest = false) {
     }
 
     if (dispatchList.length === 0) {
+      if (now < (runtimeDiagnostics.unverifiedRetryUntil || 0) && target.convId === runtimeDiagnostics.lastUnverifiedConvId) {
+        return skipWith('RETRY_BACKOFF');
+      }
       if (target.lastEventType === 'CHECKPOINT') return skipWith('ALREADY_COMPACTED');
       if (
         autoCompactConfig.lastTriggeredConvId === target.convId &&
@@ -2201,7 +2579,8 @@ async function evaluateAutoCompact(forceTest = false) {
       ) {
         return skipWith('ALREADY_TRIGGERED_FOR_TURN');
       }
-      const isOverThreshold = target.contextTotal >= thresholdTokens;
+      const targetThresholdTokens = getThresholdTokensForWm(target);
+      const isOverThreshold = target.contextTotal >= targetThresholdTokens;
       const idleElapsedMs = now - target.lastEventTs;
       const isIdleTtlReady = Boolean(
         !isOverThreshold &&
@@ -2215,16 +2594,20 @@ async function evaluateAutoCompact(forceTest = false) {
       }
       if (target.agentBusy) return skipWith('AGENT_WORKING');
       if (idleElapsedMs < idleMs) return skipWith('SESSION_BUSY');
-      dispatchList = [{ wm: target, triggerReason: isIdleTtlReady ? 'idle_ttl' : 'threshold' }];
+      dispatchList = [{
+        wm: target,
+        triggerReason: isIdleTtlReady ? 'idle_ttl' : 'threshold',
+        thresholdTokens: isIdleTtlReady ? idleGuard.minTokens : targetThresholdTokens,
+      }];
     }
   } else {
-    dispatchList = [{ wm: target, triggerReason: 'threshold' }];
+    dispatchList = [{ wm: target, triggerReason: 'threshold', thresholdTokens }];
   }
 
   let lockAcquired = false;
   if (!forceTest) {
     lockAcquired = acquireCrossProcessLock();
-    if (!lockAcquired) return skipWith('LOCKED_OTHER_PROCESS');
+    if (!lockAcquired) return skipWith('LOCKED_OTHER_PROCESS', '', { persist: false });
   }
 
   autoCompactRunning = true;
@@ -2241,7 +2624,7 @@ async function evaluateAutoCompact(forceTest = false) {
     }
 
     const tDict = BACKEND_I18N[resolveLang(autoCompactConfig)] || BACKEND_I18N.en;
-    const recentConvsWindow = allConvs.slice(0, 8).filter((c) => now - c.mtimeMs < 15 * 60 * 1000);
+    const recentConvsWindow = allConvs.slice(0, 20).filter((c) => now - c.mtimeMs < 2 * 60 * 60 * 1000);
 
     let chosen = dispatchList[0];
     let res = null;
@@ -2263,84 +2646,109 @@ async function evaluateAutoCompact(forceTest = false) {
         message: `无侵入自动接力已就绪：下次对话前若上下文占用 >= ${eff.effectiveK}K 将由 Agent 撰写交接简报并通过 ConversationService API 开启新会话`,
       };
     } else {
-      for (let i = 0; i < dispatchList.length; i++) {
-        const cand = dispatchList[i];
+      const beforeSnapshots = new Map();
+      const dispatchIds = new Set();
+      for (const cand of dispatchList) {
         const wm = cand.wm;
-        if (!forceTest && wm) {
-          if (
-            autoCompactConfig.lastTriggeredConvId === wm.convId &&
-            autoCompactConfig.lastTriggeredEventTs &&
-            autoCompactConfig.lastTriggeredEventTs === wm.lastEventTs
-          ) {
-            continue;
+        if (!wm?.convId) continue;
+        dispatchIds.add(wm.convId);
+        if (!forceTest) {
+          const p = getTranscriptPath(wm.convId);
+          if (p && existsSync(p)) {
+            try {
+              const st = statSync(p);
+              beforeSnapshots.set(wm.convId, { path: p, size: st.size, mtimeMs: st.mtimeMs });
+            } catch {}
           }
         }
-        chosen = cand;
-        const recentOthers = !forceTest && wm
-          ? recentConvsWindow.filter((c) => c.id !== wm.convId)
-          : [];
-        const anyOtherBusy = recentOthers.some((c) => {
-          const lsState = c.lsRunState || convServiceCache.map.get(c.id)?.runState || '';
-          if (lsState === 'RUN_STATE_RUNNING' || lsState === 'RUN_STATE_CANCELLING') return true;
-          if (lsState === 'RUN_STATE_IDLE') return false;
-          const hs = hookStateNow[c.id] || {};
-          const hBusy = Boolean(hs.turnActive && !hs.fullyIdle && (hs.startedAt || 0) > (hs.stoppedAt || 0) && now - (hs.startedAt || 0) < 10 * 60 * 1000);
-          return Boolean(c.transcriptBusy || hBusy);
-        });
-        const targetTokens = wm ? extractTitleTokens(wm.convTitle) : [];
-        const otherTokens = [...new Set(recentOthers.flatMap((c) => extractTitleTokens(c.title)))].filter((t) => !targetTokens.includes(t));
-        const toastMeta = {
-          title: tDict.toastTitle,
-          line1: tDict.toastLine1(fmtKShort(wm?.contextTotal || thresholdTokens), eff.effectiveK, wm?.model || 'Active Model'),
-          line2: (wm?.convTitle || tDict.toastLine2).slice(0, 32),
-        };
+      }
 
-        tPath = !forceTest && wm?.convId ? getTranscriptPath(wm.convId) : null;
-        beforeSize = 0;
-        beforeMtime = 0;
-        if (tPath && existsSync(tPath)) {
-          try {
-            const st = statSync(tPath);
-            beforeSize = st.size;
-            beforeMtime = st.mtimeMs;
-          } catch {}
-        }
-
-        otherSnapshots = !forceTest && mode === 'ui_send' && wm?.convId
-          ? allConvs
-              .slice(0, 12)
-              .filter((c) => c.id !== wm.convId)
-              .map((c) => {
-                const p = getTranscriptPath(c.id);
-                if (!p || !existsSync(p)) return null;
-                try {
-                  const st = statSync(p);
-                  return { id: c.id, path: p, size: st.size, mtimeMs: st.mtimeMs };
-                } catch {
-                  return null;
-                }
-              })
-              .filter(Boolean)
-          : [];
-
-        res = await runPlatformCompact(mode, toastMeta, {
-          requireForeground: !forceTest && mode === 'ui_send',
-          minInputIdleMs: !forceTest && mode === 'ui_send' ? inputIdleMs : 0,
-          draftProtect: autoCompactConfig.draftProtect !== false,
-          targetTitle: wm?.convTitle || '',
-          targetTokens,
-          otherTokens,
-          anyOtherBusy,
+      const eligibleForPs = dispatchList
+        .filter((cand) => {
+          if (forceTest || !cand.wm) return true;
+          return !(
+            autoCompactConfig.lastTriggeredConvId === cand.wm.convId &&
+            autoCompactConfig.lastTriggeredEventTs &&
+            autoCompactConfig.lastTriggeredEventTs === cand.wm.lastEventTs
+          );
         });
 
-        if (
-          res.deferred &&
-          (res.reason === 'DEFERRED_OTHER_WINDOW' || res.reason === 'DEFERRED_WRONG_CONVERSATION') &&
-          i + 1 < dispatchList.length
-        ) {
-          continue;
-        }
-        break;
+      if (eligibleForPs.length === 0) {
+        return skipWith('ALREADY_TRIGGERED_FOR_TURN');
+      }
+
+      const firstWm = eligibleForPs[0].wm;
+      const otherConvs = !forceTest
+        ? recentConvsWindow.filter((c) => !dispatchIds.has(c.id)).slice(0, 12)
+        : [];
+      const anyOtherBusy = otherConvs.some((c) => {
+        const lsState = c.lsRunState || convServiceCache.map.get(c.id)?.runState || '';
+        if (lsState === 'RUN_STATE_RUNNING' || lsState === 'RUN_STATE_CANCELLING') return true;
+        if (lsState === 'RUN_STATE_IDLE') return false;
+        const hs = hookStateNow[c.id] || {};
+        const hBusy = Boolean(hs.turnActive && !hs.fullyIdle && (hs.startedAt || 0) > (hs.stoppedAt || 0) && now - (hs.startedAt || 0) < 10 * 60 * 1000);
+        return Boolean(c.transcriptBusy || hBusy || c.dbNotFullyIdle);
+      });
+
+      const psCandidates = eligibleForPs
+        .filter((cand) => cand.wm)
+        .map((cand) => ({
+          convId: cand.wm.convId,
+          title: cand.wm.convTitle || '',
+          tokens: extractTitleTokens(cand.wm.convTitle || ''),
+        }));
+      const psOtherCandidates = otherConvs.map((c) => ({
+        convId: c.id,
+        title: c.title || '',
+        tokens: extractTitleTokens(c.title || ''),
+      }));
+
+      const toastMeta = {
+        title: tDict.toastTitle,
+        line1: tDict.toastLine1(fmtKShort(firstWm?.contextTotal || thresholdTokens), eff.effectiveK, firstWm?.model || 'Active Model'),
+        line2: (firstWm?.convTitle || tDict.toastLine2).slice(0, 32),
+      };
+
+      otherSnapshots = !forceTest && mode === 'ui_send'
+        ? allConvs
+            .slice(0, 16)
+            .filter((c) => !dispatchIds.has(c.id))
+            .map((c) => {
+              const p = getTranscriptPath(c.id);
+              if (!p || !existsSync(p)) return null;
+              try {
+                const st = statSync(p);
+                return { id: c.id, path: p, size: st.size, mtimeMs: st.mtimeMs };
+              } catch {
+                return null;
+              }
+            })
+            .filter(Boolean)
+        : [];
+
+      res = await runPlatformCompact(mode, toastMeta, {
+        requireForeground: !forceTest && mode === 'ui_send',
+        minInputIdleMs: !forceTest && mode === 'ui_send' ? inputIdleMs : 0,
+        draftProtect: autoCompactConfig.draftProtect !== false,
+        targetTitle: firstWm?.convTitle || '',
+        targetConvId: firstWm?.convId || '',
+        candidates: psCandidates,
+        otherCandidates: psOtherCandidates,
+        anyOtherBusy,
+      });
+
+      if (res && res.matchedConvId) {
+        const hit = eligibleForPs.find((cand) => cand.wm?.convId === res.matchedConvId);
+        if (hit) chosen = hit;
+      } else {
+        chosen = eligibleForPs[0];
+      }
+
+      const snap = chosen?.wm?.convId ? beforeSnapshots.get(chosen.wm.convId) : null;
+      if (snap) {
+        tPath = snap.path;
+        beforeSize = snap.size;
+        beforeMtime = snap.mtimeMs;
       }
       if (!res) {
         return skipWith('ALREADY_TRIGGERED_FOR_TURN');
@@ -2349,10 +2757,18 @@ async function evaluateAutoCompact(forceTest = false) {
 
     const activeWm = chosen?.wm || target;
     const triggerReason = chosen?.triggerReason || 'threshold';
+    const activeThresholdTokens = chosen?.thresholdTokens || thresholdTokens;
 
     if (!forceTest && res.deferred) {
       if (res.bumpK) {
         snoozeAutoCompact({ bumpK: res.bumpK });
+      }
+      if (
+        res.reason === 'DEFERRED_NOT_FOREGROUND' ||
+        res.reason === 'DEFERRED_WRONG_CONVERSATION' ||
+        res.reason === 'DEFERRED_DASHBOARD_TAB'
+      ) {
+        runtimeDiagnostics.deferredUntil = Date.now() + 5000;
       }
       autoCompactConfig.lastTriggeredStatus = `静默挂起: ${res.message}`;
       recordSkip(res.reason || 'DEFERRED', res.message || '');
@@ -2413,7 +2829,7 @@ async function evaluateAutoCompact(forceTest = false) {
       convId: activeWm?.convId || 'manual-test',
       convTitle: activeWm?.convTitle || '手动测试',
       contextTotal: activeWm?.contextTotal || 0,
-      thresholdTokens: triggerReason === 'idle_ttl' ? idleGuard.minTokens : thresholdTokens,
+      thresholdTokens: activeThresholdTokens,
       mode,
       triggerReason,
       ok: sendOk,
@@ -2620,13 +3036,44 @@ function buildLiveDiagnosis(cfg, target, eff, idleGuard, diag, now = Date.now())
 function getAutoCompactStatus() {
   syncAutoCompactConfigFromDisk();
   const now = Date.now();
-  const target = getLatestActiveWatermark(2 * 60 * 60 * 1000);
+  const allConvs = getAllConversations();
+  const hookStateNow = loadHookState();
+  const allCandidates = getActiveCandidateWatermarks(allConvs, hookStateNow, convServiceCache.map, now, 2 * 60 * 60 * 1000);
+  const target = allCandidates[0] || null;
   const eff = resolveEffectiveThreshold(target);
   const idleGuard = resolveEffectiveIdleGuard(eff.effectiveK);
   const thresholdTokens = eff.effectiveTokens;
   const cooldownMs = Math.max(15, Number(autoCompactConfig.cooldownSeconds) || 60) * 1000;
   const cooldownLeftSec = Math.max(0, Math.ceil(((autoCompactConfig.lastTriggeredAt || 0) + cooldownMs - now) / 1000));
   const snoozeLeftSec = Math.max(0, Math.ceil(((autoCompactConfig.snoozedUntil || 0) - now) / 1000));
+  const allEvs = [];
+  for (const c of allConvs) {
+    for (const e of c.events) allEvs.push(e);
+  }
+  const tMode = VALID_THRESHOLD_MODES.has(autoCompactConfig.thresholdMode)
+    ? autoCompactConfig.thresholdMode
+    : 'auto';
+  const modelThreshCache = new Map();
+  const pendingOverThreshold = [];
+  for (const wm of allCandidates) {
+    if (wm.agentBusy || wm.lastEventType === 'CHECKPOINT') continue;
+    let wmTh = thresholdTokens;
+    if (tMode === 'auto') {
+      const mKey = wm.model && wm.model !== 'unknown' ? wm.model : '__default__';
+      if (!modelThreshCache.has(mKey)) {
+        modelThreshCache.set(mKey, Math.max(50, computeAutoThresholdForModel(allEvs, wm.model || '', now).autoK) * 1000);
+      }
+      wmTh = modelThreshCache.get(mKey);
+    }
+    if (wm.contextTotal >= wmTh) {
+      pendingOverThreshold.push({
+        convId: wm.convId,
+        convTitle: wm.convTitle,
+        contextTotal: wm.contextTotal,
+        thresholdTokens: wmTh,
+      });
+    }
+  }
   const overThreshold = Boolean(
     autoCompactConfig.enabled &&
     target &&
@@ -2646,6 +3093,7 @@ function getAutoCompactStatus() {
     cooldownLeftSec,
     snoozeLeftSec,
     activeTarget: target,
+    pendingOverThreshold,
     liveDiagnosis,
     runtimeDiagnostics: { ...runtimeDiagnostics },
     handoffAudit: readHandoffAuditHistory(12),
@@ -3419,6 +3867,7 @@ export function updateAutoCompactConfig(body = {}) {
   autoCompactConfig.snoozedUntil = 0;
   runtimeDiagnostics.unverifiedRetryUntil = 0;
   runtimeDiagnostics.lastUnverifiedConvId = '';
+  runtimeDiagnostics.deferredUntil = 0;
   saveAutoCompactConfig(autoCompactConfig, { forceUserWrite: true });
   return getAutoCompactStatus();
 }
@@ -3539,6 +3988,19 @@ const server = createServer(async (req, res) => {
 
 const isDirectRun = process.argv[1] && fileURLToPath(import.meta.url).toLowerCase() === resolve(process.argv[1]).toLowerCase();
 if (isDirectRun) {
+  writeSidecarHeartbeat();
+  const heartbeatTimer = setInterval(() => {
+    writeSidecarHeartbeat();
+  }, 5000);
+  if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+
+  const onShutdown = () => {
+    clearSidecarHeartbeat();
+  };
+  process.once('exit', onShutdown);
+  process.once('SIGINT', () => { onShutdown(); process.exit(0); });
+  process.once('SIGTERM', () => { onShutdown(); process.exit(0); });
+
   setInterval(() => {
     evaluateAutoCompact(false).catch(() => {});
   }, 3000);

@@ -16,6 +16,7 @@ import {
   triggerCompactNow,
   snoozeAutoCompact,
   evaluateAutoCompact,
+  isSidecarPollerAlive,
   installRtkCli,
   initRtkAntigravityPlugin,
   checkPluginUpdate,
@@ -83,7 +84,7 @@ const __App = ${AppId};
 const __applyTheme = ${applyThemeId || '(() => {})'};
 const __applyVars = ${applyVarsId || '(() => {})'};
 
-const app = new __App({ name: 'Context & Cache Monitor', version: '1.8.29' }, {});
+const app = new __App({ name: 'Context & Cache Monitor', version: '1.9.3' }, {});
 
 const applyCtx = (ctx) => {
   if (!ctx) return;
@@ -185,7 +186,7 @@ ensureConnected()
 }
 
 const server = new Server(
-  { name: 'context-monitor', version: '1.8.29' },
+  { name: 'context-monitor', version: '1.9.3' },
   {
     capabilities: {
       tools: {},
@@ -474,5 +475,6 @@ const transport = new StdioServerTransport();
 await server.connect(transport);
 
 setInterval(() => {
+  if (isSidecarPollerAlive(15000)) return;
   evaluateAutoCompact(false).catch(() => {});
 }, 3000);

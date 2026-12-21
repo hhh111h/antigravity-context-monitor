@@ -1558,7 +1558,7 @@
         <label class="p-check">
           <input type="checkbox" id="acVerifySend" checked />
           <span class="p-check-box"></span>
-          <span data-i18n="verifySendLbl">发送后验证生效（2.5s 内未触发压缩则 30s 后重试）</span>
+          <span data-i18n="verifySendLbl">发送后验证生效（5s 内未触发压缩则 90s 后最多重试 1 次）</span>
         </label>
       </div>
       <div id="acLastResult" style="font-size:11px;color:var(--subtle)"></div>
@@ -1722,7 +1722,7 @@ const I18N = {
     cooldownLbl: 'Cooldown (sec)',
     inputIdleLbl: 'Keyboard/Mouse Grace (sec)',
     draftProtectLbl: 'Draft protection (skip if chat box contains unsent text)',
-    verifySendLbl: 'Verify send effect (retry after 30s if transcript stays idle)',
+    verifySendLbl: 'Verify send effect (retry once after 90s if transcript stays idle for 5s)',
     testBtn: 'Test Trigger',
     testingBtn: 'Testing…',
     closeBtn: 'Close',
@@ -2006,7 +2006,7 @@ const I18N = {
     cooldownLbl: '最小冷却 (秒)',
     inputIdleLbl: '键鼠静默保护 (秒)',
     draftProtectLbl: '草稿保护（检测到聊天输入框有未发送文字时跳过）',
-    verifySendLbl: '发送后验证生效（2.5s 内未触发压缩则 30s 后重试）',
+    verifySendLbl: '发送后验证生效（5s 内未触发压缩则 90s 后最多重试 1 次）',
     testBtn: '测试触发',
     testingBtn: '测试中…',
     closeBtn: '关闭',
