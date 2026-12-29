@@ -22,10 +22,15 @@
 
 ---
 
-## v1.9.0–v1.9.3 Fork Enhancements (hhh111h)
+## v1.9.0–v1.9.4 Fork Enhancements (hhh111h)
 
 Built on top of upstream `FableFatale/antigravity-context-monitor` (`v1.8.29`), this fork adds hardened Windows/UI-Send reliability, cross-conversation safety, and live diagnostics:
 
+- **v1.9.4 Fix Plain-Text `/compact` Submission (Antigravity v2.43.1+ Slash-Menu Trigger & Real `CHECKPOINT` Verification)**:
+  - Root cause: pasting `"/compact"` via clipboard (`Ctrl+V` / `Cmd+V`) does not open Antigravity's `/` slash-command menu, so pressing Enter sends `"/compact"` as plain chat text to the model instead of invoking compaction.
+  - Fix (Windows & macOS): replaces clipboard paste with IME-proof Win32 `SendInput` `KEYEVENTF_UNICODE` typing (with hardware `SendKeys("/")` fallback), verifies the menu via UIA `ExpandCollapsePattern` (`Expanded`) and `Find-AgyCompactMenuItem`, selects the command via `InvokePattern`/`SelectionItemPattern`/Enter, and **hard-aborts + clears the composer** (`DEFERRED_SLASH_MENU_NOT_OPEN`) if the menu never opens.
+  - Adds UIA stop-button busy detection (`agy-stop-button` / `Cancel (Ctrl+D)`) returning `DEFERRED_AGENT_RUNNING_UI` when the composer is actively generating.
+  - Upgrades post-send verification (`waitForCompactionOutcome`) to require a real `CHECKPOINT` transcript entry; detects plain-text fallback (`PLANNER_RESPONSE` without `CHECKPOINT` → `SENT_PLAIN_TEXT_DETECTED`) and locks the turn immediately.
 - **v1.9.3 Auto-Compact Reliability Fix (SQLite Fallback, Heartbeat Coordination & Single-Shot Matching)**:
   - Adds a cached read-only `conversation_summaries.db` fallback (`loadConvSummariesFromDb`) so official conversation titles, subagent flags, `not_fully_idle` state, and workspace names are resolved even in processes without `ANTIGRAVITY_LS_ADDRESS` (e.g. `mcp/server.mjs`).
   - Adds `sidecar-heartbeat.json` poller coordination and dead-PID lock reclamation so the MCP process yields when the sidecar is active, eliminating `LOCKED_OTHER_PROCESS` lock starvation.

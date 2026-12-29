@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,8 +13,10 @@ import {
   isSidecarPollerAlive,
   loadConvSummariesFromDb,
   matchForegroundTitleToCandidates,
+  runMacOsCompact,
   runPowerShellCompact,
   selectActiveWatermark,
+  waitForCompactionOutcome,
   writeSidecarHeartbeat,
 } from '../sidecars/context-monitor/server.mjs';
 
@@ -395,6 +397,149 @@ test('sidecar heartbeat detects alive vs stale/dead/self poller', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('v1.9.4 PowerShell script uses SendInput Unicode slash-menu flow and never blind Ctrl+V', async () => {
+  let decoded = '';
+  await runPowerShellCompact('ui_send', null, {
+    platform: 'win32',
+    requireForeground: true,
+    draftProtect: true,
+    candidates: [{ convId: 'c1', title: 'Demo Chat', tokens: ['demo'] }],
+    _execFile: (cmd, args, opts, cb) => {
+      decoded = extractPsScript(args);
+      cb(null, JSON.stringify({ ok: true }), '');
+    },
+  });
+
+  // Must use SendInput Unicode + UIA slash-menu & busy checks
+  assert.equal(decoded.includes('SendInput'), true);
+  assert.equal(decoded.includes('KEYEVENTF_UNICODE'), true);
+  assert.equal(decoded.includes('0x0004'), true);
+  assert.equal(decoded.includes('SendUnicodeChar'), true);
+  assert.equal(decoded.includes('Test-AgyComposerBusy'), true);
+  assert.equal(decoded.includes('agy-stop-button'), true);
+  assert.equal(decoded.includes('Test-AgyComboExpanded'), true);
+  assert.equal(decoded.includes('ExpandCollapsePattern'), true);
+  assert.equal(decoded.includes('Find-AgyCompactMenuItem'), true);
+  assert.equal(decoded.includes('DEFERRED_AGENT_RUNNING_UI'), true);
+  assert.equal(decoded.includes('DEFERRED_SLASH_MENU_NOT_OPEN'), true);
+  // Must NOT blind-paste /compact via Ctrl+V
+  assert.equal(decoded.includes('SendKeys]::SendWait("^v")'), false);
+  // Must NOT contain undefined variable scope bug in Find-AgyCompactMenuItem callback
+  const menuFnStart = decoded.indexOf('function Find-AgyCompactMenuItem');
+  const menuFnEnd = decoded.indexOf('function Type-AgyUnicode');
+  assert.notEqual(menuFnStart, -1);
+  assert.notEqual(menuFnEnd, -1);
+  const menuFnBody = decoded.slice(menuFnStart, menuFnEnd);
+  assert.equal(menuFnBody.includes('$sc -gt $bestScore'), false);
+  assert.equal(menuFnBody.includes('$sc -gt $script:compactMenuBestScore'), true);
+  assert.equal(menuFnBody.includes('ControlType]::Option'), false);
+
+  // Compile Win32 C# struct in real PowerShell 5.1 & verify x64/x86 INPUT size
+  const addTypeStart = decoded.indexOf('Add-Type @"');
+  const addTypeEnd = decoded.indexOf('"@', addTypeStart + 10);
+  assert.notEqual(addTypeStart, -1);
+  assert.notEqual(addTypeEnd, -1);
+  const addTypeBlock = decoded.slice(addTypeStart, addTypeEnd + 2);
+
+  // Also load UIA helpers in the same PowerShell session to verify zero syntax errors
+  const uiaStart = decoded.indexOf('Add-Type -AssemblyName UIAutomationClient');
+  const invokeStart = decoded.indexOf('function Invoke-AgySlashCompact', uiaStart);
+  const invokeReturnIdx = decoded.indexOf('selectedViaUia = $selectedViaUia }', invokeStart);
+  const invokeEnd = decoded.indexOf('\r\n}', invokeReturnIdx);
+  assert.notEqual(uiaStart, -1);
+  assert.notEqual(invokeStart, -1);
+  assert.notEqual(invokeEnd, -1);
+  const helpersSnippet = decoded.slice(uiaStart, invokeStart);
+  const invokeSnippet = decoded.slice(invokeStart, invokeEnd + 3);
+
+  const checkPs = [
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    'Add-Type -AssemblyName System.Windows.Forms',
+    addTypeBlock,
+    helpersSnippet,
+    invokeSnippet,
+    '$sz = [System.Runtime.InteropServices.Marshal]::SizeOf([type]"Win32+INPUT")',
+    '$is64 = [System.Environment]::Is64BitProcess',
+    '$nullBusy = Test-AgyComposerBusy $null',
+    '$nullExp = Test-AgyComboExpanded $null',
+    '$nullItem = Find-AgyCompactMenuItem $null',
+    '@{ size = $sz; is64 = $is64; nullBusy = $nullBusy; nullExp = $nullExp; nullItem = ($null -eq $nullItem) } | ConvertTo-Json -Compress',
+  ].join('\r\n');
+  const psDir = mkdtempSync(join(tmpdir(), 'cm-ps-'));
+  let out = '';
+  try {
+    const psPath = join(psDir, 'check.ps1');
+    writeFileSync(psPath, `\uFEFF${checkPs}`, 'utf8');
+    out = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', psPath],
+      { encoding: 'utf8' }
+    );
+  } finally {
+    rmSync(psDir, { recursive: true, force: true });
+  }
+  const res = JSON.parse(out.trim().split(/\r?\n/).pop());
+  assert.equal(res.size, res.is64 ? 40 : 28);
+  assert.equal(res.nullBusy, false);
+  assert.equal(res.nullExp, false);
+  assert.equal(res.nullItem, true);
+});
+
+test('waitForCompactionOutcome distinguishes CHECKPOINT, plain-text PLANNER_RESPONSE, and NO_CHANGE', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cm-outcome-'));
+  try {
+    // 1. CHECKPOINT appended
+    const p1 = join(dir, 'cp.jsonl');
+    writeFileSync(p1, JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 1 }) + '\n', 'utf8');
+    const st1 = statSync(p1);
+    setTimeout(() => {
+      appendFileSync(p1, JSON.stringify({ type: 'USER_INPUT', content: '/compact' }) + '\n' + JSON.stringify({ type: 'CHECKPOINT', step_index: 2 }) + '\n', 'utf8');
+    }, 80);
+    const out1 = await waitForCompactionOutcome(p1, st1.size, st1.mtimeMs, 2000);
+    assert.deepEqual(out1, { status: 'CHECKPOINT', verified: true });
+
+    // 2. Plain-text /compact answered by PLANNER_RESPONSE without CHECKPOINT
+    const p2 = join(dir, 'plain.jsonl');
+    writeFileSync(p2, JSON.stringify({ type: 'USER_INPUT', content: 'hi' }) + '\n', 'utf8');
+    const st2 = statSync(p2);
+    setTimeout(() => {
+      appendFileSync(p2, JSON.stringify({ type: 'USER_INPUT', content: '/compact' }) + '\n' + JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 3 }) + '\n', 'utf8');
+    }, 80);
+    const out2 = await waitForCompactionOutcome(p2, st2.size, st2.mtimeMs, 2500);
+    assert.deepEqual(out2, { status: 'PLAIN_TEXT_MISTAKEN', verified: false });
+
+    // 3. No change
+    const p3 = join(dir, 'idle.jsonl');
+    writeFileSync(p3, JSON.stringify({ type: 'USER_INPUT', content: 'hi' }) + '\n', 'utf8');
+    const st3 = statSync(p3);
+    const out3 = await waitForCompactionOutcome(p3, st3.size, st3.mtimeMs, 450);
+    assert.deepEqual(out3, { status: 'NO_CHANGE', verified: false });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runMacOsCompact types / and compact instead of Cmd+V paste', async () => {
+  const osaScripts = [];
+  const res = await runMacOsCompact('ui_send', null, {
+    requireForeground: false,
+    _execFileAsync: async (cmd, args) => {
+      if (cmd === 'pbpaste') return { ok: true, code: 0, stdout: 'old', stderr: '' };
+      if (cmd === 'osascript') {
+        osaScripts.push(args.join(' '));
+        return { ok: true, code: 0, stdout: '', stderr: '' };
+      }
+      return { ok: true, code: 0, stdout: '', stderr: '' };
+    },
+    _execFileWithInput: async () => ({ ok: true, code: 0, stdout: '', stderr: '' }),
+  });
+  assert.equal(res.ok, true);
+  assert.equal(osaScripts.length, 1);
+  assert.equal(osaScripts[0].includes('keystroke "/"'), true);
+  assert.equal(osaScripts[0].includes('keystroke "compact"'), true);
+  assert.equal(osaScripts[0].includes('keystroke "v" using command down'), false);
 });
 
 test('repository contains no hardcoded personal paths or secrets', () => {

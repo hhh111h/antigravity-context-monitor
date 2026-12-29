@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -1474,6 +1474,60 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
     : (VALID_SEND_KEYS.has(autoCompactConfig.sendKey) ? autoCompactConfig.sendKey : 'enter');
   const submitKeySeq = sendKey === 'ctrl_enter' ? '^{ENTER}' : '{ENTER}';
   return new Promise((resolve) => {
+    const win32CSharpClassLines = [
+      'public class Win32 {',
+      '  public const uint INPUT_KEYBOARD = 1;',
+      '  public const uint KEYEVENTF_KEYUP = 0x0002;',
+      '  public const uint KEYEVENTF_UNICODE = 0x0004;',
+      '  [StructLayout(LayoutKind.Sequential)]',
+      '  public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }',
+      '  [StructLayout(LayoutKind.Sequential)]',
+      '  public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }',
+      '  [StructLayout(LayoutKind.Sequential)]',
+      '  public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }',
+      '  [StructLayout(LayoutKind.Sequential)]',
+      '  public struct HARDWAREINPUT { public uint uMsg; public ushort wParamL; public ushort wParamH; }',
+      '  [StructLayout(LayoutKind.Explicit)]',
+      '  public struct INPUTUNION {',
+      '    [FieldOffset(0)] public MOUSEINPUT mi;',
+      '    [FieldOffset(0)] public KEYBDINPUT ki;',
+      '    [FieldOffset(0)] public HARDWAREINPUT hi;',
+      '  }',
+      '  [StructLayout(LayoutKind.Sequential)]',
+      '  public struct INPUT { public uint type; public INPUTUNION u; }',
+      '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+      '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
+      '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+      '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);',
+      '  [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);',
+      '  [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);',
+      '  public static uint GetInputIdleMs() {',
+      '    LASTINPUTINFO lii = new LASTINPUTINFO();',
+      '    lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));',
+      '    if (!GetLastInputInfo(ref lii)) return 999999;',
+      '    return unchecked((uint)Environment.TickCount - lii.dwTime);',
+      '  }',
+      '  public static uint SendUnicodeChar(char ch) {',
+      '    INPUT[] inputs = new INPUT[2];',
+      '    inputs[0].type = INPUT_KEYBOARD;',
+      '    inputs[0].u.ki.wVk = 0;',
+      '    inputs[0].u.ki.wScan = (ushort)ch;',
+      '    inputs[0].u.ki.dwFlags = KEYEVENTF_UNICODE;',
+      '    inputs[1].type = INPUT_KEYBOARD;',
+      '    inputs[1].u.ki.wVk = 0;',
+      '    inputs[1].u.ki.wScan = (ushort)ch;',
+      '    inputs[1].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;',
+      '    return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));',
+      '  }',
+      '  public static void SendUnicodeText(string text, int delayMs) {',
+      '    if (string.IsNullOrEmpty(text)) return;',
+      '    for (int i = 0; i < text.Length; i++) {',
+      '      SendUnicodeChar(text[i]);',
+      '      if (delayMs > 0) System.Threading.Thread.Sleep(delayMs);',
+      '    }',
+      '  }',
+      '}',
+    ];
     const uiaHelpers = [
       'Add-Type -AssemblyName UIAutomationClient -ErrorAction SilentlyContinue',
       'Add-Type -AssemblyName UIAutomationTypes -ErrorAction SilentlyContinue',
@@ -1521,6 +1575,153 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
       '    } catch {}',
       '  }',
       '  return $bestEl',
+      '}',
+      'function Test-AgyComposerBusy($chatEl) {',
+      '  if ($null -eq $chatEl) { return $false }',
+      '  $btnCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)',
+      '  $cur = $chatEl',
+      '  for ($depth = 0; $depth -lt 2; $depth++) {',
+      '    try {',
+      '      $cur = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($cur)',
+      '      if ($null -eq $cur) { break }',
+      '      $btns = $cur.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)',
+      '      foreach ($b in $btns) {',
+      '        try {',
+      '          if (-not $b.Current.IsEnabled -or $b.Current.IsOffscreen) { continue }',
+      '          $cls = [string]$b.Current.ClassName',
+      '          $nm = [string]$b.Current.Name',
+      '          if ($cls -match "agy-stop-button" -or $nm -match "取消\\s*\\(Ctrl\\+D\\)|Cancel\\s*\\(Ctrl\\+D\\)|停止生成|Stop generating") {',
+      '            return $true',
+      '          }',
+      '        } catch {}',
+      '      }',
+      '    } catch { break }',
+      '  }',
+      '  return $false',
+      '}',
+      'function Test-AgyComboExpanded($chatEl) {',
+      '  if ($null -eq $chatEl) { return $false }',
+      '  try {',
+      '    $ecp = $null',
+      '    if ($chatEl.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$ecp)) {',
+      '      return ([string]$ecp.Current.ExpandCollapseState -eq "Expanded")',
+      '    }',
+      '  } catch {}',
+      '  return $false',
+      '}',
+      'function Find-AgyCompactMenuItem($rootEl) {',
+      '  if ($null -eq $rootEl) { return $null }',
+      '  $liCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)',
+      '  $miCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)',
+      '  $anyItem = New-Object System.Windows.Automation.OrCondition($liCond, $miCond)',
+      '  $listCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::List)',
+      '  $menuCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Menu)',
+      '  $containerCond = New-Object System.Windows.Automation.OrCondition($listCond, $menuCond)',
+      '  $btnCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)',
+      '  $nameRe = "(?i)(^/?compact\\b|\\bcompact\\b.*(压缩|compress|context|convers)|压缩上下文)"',
+      '  $script:compactMenuBestEl = $null',
+      '  $script:compactMenuBestScore = -1',
+      '  $checkCand = {',
+      '    param($el, $baseScore)',
+      '    try {',
+      '      if ($el.Current.IsOffscreen) { return }',
+      '      $nm = ([string]$el.Current.Name).Trim()',
+      '      if (-not $nm -or $nm -notmatch $nameRe) { return }',
+      '      $sc = $baseScore',
+      '      if ($nm -match "(?i)^/?compact\\b") { $sc += 50 }',
+      '      if ($nm -match "压缩|compress|context|convers") { $sc += 20 }',
+      '      if ($sc -gt $script:compactMenuBestScore) { $script:compactMenuBestScore = $sc; $script:compactMenuBestEl = $el }',
+      '    } catch {}',
+      '  }',
+      '  try {',
+      '    $items = $rootEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $anyItem)',
+      '    foreach ($it in $items) { & $checkCand $it 100 }',
+      '  } catch {}',
+      '  if ($null -eq $script:compactMenuBestEl) {',
+      '    try {',
+      '      $containers = $rootEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $containerCond)',
+      '      foreach ($ct in $containers) {',
+      '        try {',
+      '          if ($ct.Current.IsOffscreen) { continue }',
+      '          $btns = $ct.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)',
+      '          foreach ($b in $btns) { & $checkCand $b 60 }',
+      '        } catch {}',
+      '      }',
+      '    } catch {}',
+      '  }',
+      '  return $script:compactMenuBestEl',
+      '}',
+      'function Type-AgyUnicode($text, $delayMs) {',
+      '  if (-not $text) { return }',
+      '  foreach ($ch in $text.ToCharArray()) {',
+      '    [Win32]::SendUnicodeChar($ch) | Out-Null',
+      '    if ($delayMs -gt 0) { Start-Sleep -Milliseconds $delayMs }',
+      '  }',
+      '}',
+      'function Clear-AgyChatInput() {',
+      '  [System.Windows.Forms.SendKeys]::SendWait("^a")',
+      '  Start-Sleep -Milliseconds 60',
+      '  [System.Windows.Forms.SendKeys]::SendWait("{BACKSPACE}")',
+      '  Start-Sleep -Milliseconds 100',
+      '}',
+      'function Invoke-AgySlashCompact($rootEl, $chatEl, $submitKeySeq) {',
+      '  $expanded = $false',
+      '  $menuItem = $null',
+      '  [Win32]::SendUnicodeChar([char]"/") | Out-Null',
+      '  Start-Sleep -Milliseconds 180',
+      '  Type-AgyUnicode "compact" 30',
+      '  for ($i = 0; $i -lt 9; $i++) {',
+      '    Start-Sleep -Milliseconds 100',
+      '    $expanded = Test-AgyComboExpanded $chatEl',
+      '    $menuItem = Find-AgyCompactMenuItem $rootEl',
+      '    if ($expanded -or ($null -ne $menuItem)) { break }',
+      '  }',
+      '  if ((-not $expanded) -and ($null -eq $menuItem)) {',
+      '    Clear-AgyChatInput',
+      '    [System.Windows.Forms.SendKeys]::SendWait("/")',
+      '    Start-Sleep -Milliseconds 240',
+      '    Type-AgyUnicode "compact" 30',
+      '    for ($i = 0; $i -lt 9; $i++) {',
+      '      Start-Sleep -Milliseconds 100',
+      '      $expanded = Test-AgyComboExpanded $chatEl',
+      '      $menuItem = Find-AgyCompactMenuItem $rootEl',
+      '      if ($expanded -or ($null -ne $menuItem)) { break }',
+      '    }',
+      '  }',
+      '  if ((-not $expanded) -and ($null -eq $menuItem)) {',
+      '    Clear-AgyChatInput',
+      '    return @{ ok = $false; deferred = $true; reason = "DEFERRED_SLASH_MENU_NOT_OPEN"; message = "输入 /compact 后未检测到斜杠命令下拉菜单，已自动清空输入框避免以纯文本发给模型" }',
+      '  }',
+      '  $selectedViaUia = $false',
+      '  if ($null -ne $menuItem) {',
+      '    try {',
+      '      $inv = $null',
+      '      if ($menuItem.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$inv)) {',
+      '        $inv.Invoke()',
+      '        $selectedViaUia = $true',
+      '      }',
+      '    } catch {}',
+      '    if (-not $selectedViaUia) {',
+      '      try {',
+      '        $sel = $null',
+      '        if ($menuItem.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sel)) {',
+      '          $sel.Select()',
+      '          $selectedViaUia = $true',
+      '        }',
+      '      } catch {}',
+      '    }',
+      '  }',
+      '  if (-not $selectedViaUia) {',
+      '    [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")',
+      '  }',
+      '  for ($j = 0; $j -lt 5; $j++) {',
+      '    Start-Sleep -Milliseconds 100',
+      '    if (-not (Test-AgyComboExpanded $chatEl)) { break }',
+      '  }',
+      '  Start-Sleep -Milliseconds 160',
+      '  [System.Windows.Forms.SendKeys]::SendWait($submitKeySeq)',
+      '  Start-Sleep -Milliseconds 150',
+      '  return @{ ok = $true; selectedViaUia = $selectedViaUia }',
       '}',
     ];
     const sendKeysLines = [
@@ -1612,6 +1813,10 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
             '$focusedIsInput = $false',
             'try { $focusedEl = [System.Windows.Automation.AutomationElement]::FocusedElement } catch {}',
             'if ($null -ne $chatEl) {',
+            '  if (Test-AgyComposerBusy $chatEl) {',
+            '    @{ ok = $false; deferred = $true; reason = "DEFERRED_AGENT_RUNNING_UI"; message = "检测到当前聊天窗口正在生成回复（停止按钮可见），已静默挂起避免排队误发" } | ConvertTo-Json -Compress',
+            '    exit 0',
+            '  }',
             '  if ($draftProtect) {',
             '    $cTxt = Get-UiaText $chatEl',
             '    if ($cTxt.Length -gt 0 -and $cTxt -ne "/compact") {',
@@ -1662,7 +1867,7 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
             '} catch {}',
             'if ($proc.MainWindowTitle -match "^Context & Cache" -and $null -eq $chatEl) {',
             ...(keepClipboard ? ['  try { [System.Windows.Forms.Clipboard]::SetText("/compact") } catch {}'] : []),
-            '  @{ ok = $false; copiedOnly = $true; reason = "NO_CHAT_INPUT_ON_DASHBOARD"; message = "当前焦点在 Context & Cache 全屏面板页且无聊天输入框，请先切回聊天对话页再点击测试或压缩" } | ConvertTo-Json -Compress',
+            '  @{ ok = $false; copiedOnly = $true; reason = "NO_CHAT_INPUT_ON_DASHBOARD"; message = "当前焦点在 Context & Cache 全屏面板页且无聊天输入框，请先切回聊天对话页再输入 /compact 并从下拉菜单选中命令" } | ConvertTo-Json -Compress',
             '  exit 0',
             '}',
             'if ($null -ne $chatEl) {',
@@ -1672,16 +1877,14 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
             '  } catch {}',
             '}',
           ]),
-      '$oldClip = $null',
-      'try { if ([System.Windows.Forms.Clipboard]::ContainsText()) { $oldClip = [System.Windows.Forms.Clipboard]::GetText() } } catch {}',
-      '[System.Windows.Forms.Clipboard]::SetText("/compact")',
-      '[System.Windows.Forms.SendKeys]::SendWait("^v")',
-      'Start-Sleep -Milliseconds 320',
-      '[System.Windows.Forms.SendKeys]::SendWait("{ENTER}")',
-      'Start-Sleep -Milliseconds 260',
-      `[System.Windows.Forms.SendKeys]::SendWait("${submitKeySeq}")`,
-      'Start-Sleep -Milliseconds 150',
-      ...(keepClipboard ? [] : ['if ($null -ne $oldClip) { try { [System.Windows.Forms.Clipboard]::SetText($oldClip) } catch {} }']),
+      '$targetInputEl = if ($null -ne $chatEl) { $chatEl } else { $focusedEl }',
+      '$slashRootEl = if ($null -ne $rootEl) { $rootEl } else { [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle) }',
+      `$slashRes = Invoke-AgySlashCompact $slashRootEl $targetInputEl "${submitKeySeq}"`,
+      'if (-not $slashRes.ok) {',
+      ...(keepClipboard ? ['  try { [System.Windows.Forms.Clipboard]::SetText("/compact") } catch {}'] : []),
+      '  $slashRes | ConvertTo-Json -Compress',
+      '  exit 0',
+      '}',
     ];
 
     let psScript;
@@ -1704,10 +1907,7 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
         'using System;',
         'using System.Runtime.InteropServices;',
         'using System.Windows.Forms;',
-        'public class Win32 {',
-        '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
-        '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
-        '}',
+        ...win32CSharpClassLines,
         'public class NoActivateToastForm : Form {',
         '  protected override bool ShowWithoutActivation { get { return true; } }',
         '  protected override CreateParams CreateParams {',
@@ -1803,21 +2003,7 @@ export function runPowerShellCompact(mode, toastMeta = null, options = {}) {
         'Add-Type @"',
         'using System;',
         'using System.Runtime.InteropServices;',
-        'public class Win32 {',
-        '  [StructLayout(LayoutKind.Sequential)]',
-        '  public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }',
-        '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
-        '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
-        '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
-        '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);',
-        '  [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);',
-        '  public static uint GetInputIdleMs() {',
-        '    LASTINPUTINFO lii = new LASTINPUTINFO();',
-        '    lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));',
-        '    if (!GetLastInputInfo(ref lii)) return 999999;',
-        '    return unchecked((uint)Environment.TickCount - lii.dwTime);',
-        '  }',
-        '}',
+        ...win32CSharpClassLines,
         '"@',
         ...sendKeysLines,
         '@{ ok = $true; reason = "SENT_KEYS"; matchedConvId = $matchedConvId; message = ("已在前台空闲时静默向窗口 [" + $proc.MainWindowTitle + "] 发送 /compact") } | ConvertTo-Json -Compress',
@@ -1916,10 +2102,12 @@ export async function runMacOsCompact(mode, toastMeta = null, options = {}) {
     }
     scriptLines.push(
       'tell application "System Events"',
-      '  keystroke "v" using command down',
+      '  keystroke "/"',
       '  delay 0.25',
+      '  keystroke "compact"',
+      '  delay 0.35',
       '  key code 36',
-      '  delay 0.22',
+      '  delay 0.26',
       `  ${submitLine}`,
       '  delay 0.15',
       'end tell',
@@ -2354,17 +2542,73 @@ function fmtKShort(n) {
   return n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
 }
 
-async function waitForTranscriptUpdate(tPath, beforeSize, beforeMtime, maxWaitMs = 1500) {
-  if (!tPath || !existsSync(tPath)) return false;
+export async function waitForCompactionOutcome(tPath, beforeSize, beforeMtime, maxWaitMs = 7000) {
+  if (!tPath || !existsSync(tPath)) return { status: 'NO_CHANGE', verified: false };
   const start = Date.now();
+  let sawPlannerAt = 0;
+  let readOffset = Math.max(0, Number(beforeSize) || 0);
   while (Date.now() - start < maxWaitMs) {
     await new Promise((r) => setTimeout(r, 180));
     try {
       const st = statSync(tPath);
-      if (st.size !== beforeSize || st.mtimeMs > beforeMtime) return true;
+      if (st.size < readOffset) readOffset = 0;
+      if (st.size > readOffset) {
+        const len = st.size - readOffset;
+        const buf = Buffer.alloc(len);
+        const fd = openSync(tPath, 'r');
+        try {
+          readSync(fd, buf, 0, len, readOffset);
+        } finally {
+          closeSync(fd);
+        }
+        const text = buf.toString('utf8');
+        const lastNl = text.lastIndexOf('\n');
+        if (lastNl >= 0) {
+          const complete = text.slice(0, lastNl);
+          readOffset += Buffer.byteLength(complete + '\n', 'utf8');
+          for (const raw of complete.split('\n')) {
+            const line = raw.trim();
+            if (!line || !line.startsWith('{')) continue;
+            try {
+              const obj = JSON.parse(line);
+              if (obj.type === 'CHECKPOINT') {
+                return { status: 'CHECKPOINT', verified: true };
+              }
+              if (obj.type === 'PLANNER_RESPONSE' && !sawPlannerAt) {
+                sawPlannerAt = Date.now();
+              }
+            } catch {}
+          }
+        } else {
+          // Handle single appended line without trailing newline
+          const line = text.trim();
+          if (line.startsWith('{') && line.endsWith('}')) {
+            try {
+              const obj = JSON.parse(line);
+              if (obj.type === 'CHECKPOINT') {
+                return { status: 'CHECKPOINT', verified: true };
+              }
+              if (obj.type === 'PLANNER_RESPONSE' && !sawPlannerAt) {
+                sawPlannerAt = Date.now();
+              }
+            } catch {}
+          }
+        }
+      }
+      if (sawPlannerAt > 0 && Date.now() - sawPlannerAt >= 1200) {
+        return { status: 'PLAIN_TEXT_MISTAKEN', verified: false };
+      }
     } catch {}
   }
-  return false;
+  if (sawPlannerAt > 0) {
+    return { status: 'PLAIN_TEXT_MISTAKEN', verified: false };
+  }
+  return { status: 'NO_CHANGE', verified: false };
+}
+
+async function waitForTranscriptUpdate(tPath, beforeSize, beforeMtime, maxWaitMs = 1500) {
+  const outcome = await waitForCompactionOutcome(tPath, beforeSize, beforeMtime, maxWaitMs);
+  return outcome.verified;
 }
 
 async function triggerCompactNow(source = 'manual_toast') {
@@ -2408,13 +2652,19 @@ async function triggerCompactNow(source = 'manual_toast') {
     let finalMsg = res.message;
     let finalReason = res.reason;
     if (res.ok && tPath) {
-      verified = await waitForTranscriptUpdate(tPath, beforeSize, beforeMtime, 1500);
+      const outcome = await waitForCompactionOutcome(tPath, beforeSize, beforeMtime, 4000);
+      verified = outcome.verified;
       if (!verified) {
         copiedOnly = true;
-        finalReason = 'COPIED_FOCUS_IN_PANEL';
-        finalMsg = process.platform === 'darwin'
-          ? '已复制 /compact 到剪贴板（点击面板按钮时焦点在右侧面板内，请点一下左侧聊天框按 Cmd+V 后选中 /compact 补全并回车两次）'
-          : '已复制 /compact 到剪贴板（点击面板按钮时焦点在右侧面板内，请点一下左侧聊天框按 Ctrl+V 后在斜杠菜单按两次回车）';
+        if (outcome.status === 'PLAIN_TEXT_MISTAKEN') {
+          finalReason = 'SENT_PLAIN_TEXT_DETECTED';
+          finalMsg = '检测到 /compact 未触发 CHECKPOINT（可能被客户端当作纯文本发送），请在聊天框手动输入 /compact 并点选下拉菜单中的命令';
+        } else {
+          finalReason = 'COPIED_FOCUS_IN_PANEL';
+          finalMsg = process.platform === 'darwin'
+            ? '已复制 /compact 到剪贴板（点击面板按钮时焦点在右侧面板内，请点一下左侧聊天框手动输入 /compact 并点选下拉菜单中的命令）'
+            : '已复制 /compact 到剪贴板（点击面板按钮时焦点在右侧面板内，请点一下左侧聊天框手动输入 /compact 并点选下拉菜单中的命令）';
+        }
       }
     }
     const entry = {
@@ -2766,7 +3016,9 @@ async function evaluateAutoCompact(forceTest = false) {
       if (
         res.reason === 'DEFERRED_NOT_FOREGROUND' ||
         res.reason === 'DEFERRED_WRONG_CONVERSATION' ||
-        res.reason === 'DEFERRED_DASHBOARD_TAB'
+        res.reason === 'DEFERRED_DASHBOARD_TAB' ||
+        res.reason === 'DEFERRED_AGENT_RUNNING_UI' ||
+        res.reason === 'DEFERRED_SLASH_MENU_NOT_OPEN'
       ) {
         runtimeDiagnostics.deferredUntil = Date.now() + 5000;
       }
@@ -2781,12 +3033,19 @@ async function evaluateAutoCompact(forceTest = false) {
     let lockTurnOnFail = false;
     const turnKey = `${activeWm?.convId || ''}:${activeWm?.lastEventTs || 0}`;
     if (!forceTest && mode === 'ui_send' && sendOk && autoCompactConfig.verifyCompactSend !== false && tPath) {
-      const verified = await waitForTranscriptUpdate(tPath, beforeSize, beforeMtime, 5000);
-      if (verified) {
+      const outcome = await waitForCompactionOutcome(tPath, beforeSize, beforeMtime, 7000);
+      if (outcome.verified) {
         finalReason = 'SENT_KEYS_VERIFIED';
         runtimeDiagnostics.unverifiedRetryUntil = 0;
         runtimeDiagnostics.lastUnverifiedConvId = '';
         delete runtimeDiagnostics.unverifiedAttempts[turnKey];
+      } else if (outcome.status === 'PLAIN_TEXT_MISTAKEN') {
+        sendOk = false;
+        lockTurnOnFail = true;
+        finalReason = 'SENT_PLAIN_TEXT_DETECTED';
+        finalMessage = '检测到 /compact 未触发 CHECKPOINT（可能被客户端当作纯文本发送），已锁定本轮停止重试';
+        runtimeDiagnostics.unverifiedRetryUntil = 0;
+        runtimeDiagnostics.lastUnverifiedConvId = '';
       } else {
         sendOk = false;
         const misfiredOther = otherSnapshots.find((s) => {
@@ -2794,7 +3053,7 @@ async function evaluateAutoCompact(forceTest = false) {
             const st = statSync(s.path);
             if (st.size <= s.size && st.mtimeMs <= s.mtimeMs) return false;
             const tail = readFileSync(s.path, 'utf-8').slice(-4096);
-            return tail.includes('/compact') || tail.includes('"CHECKPOINT"');
+            return tail.includes('"CHECKPOINT"');
           } catch {
             return false;
           }
@@ -2816,7 +3075,7 @@ async function evaluateAutoCompact(forceTest = false) {
             runtimeDiagnostics.lastUnverifiedConvId = '';
           } else {
             finalReason = 'SENT_UNVERIFIED';
-            finalMessage = '已发送按键但 5s 内未检测到触发，90s 后最多重试 1 次';
+            finalMessage = '已发送按键但 7s 内未检测到 CHECKPOINT，90s 后最多重试 1 次';
             runtimeDiagnostics.unverifiedRetryUntil = Date.now() + 90000;
             runtimeDiagnostics.lastUnverifiedConvId = activeWm?.convId || '';
           }
@@ -3017,6 +3276,8 @@ function buildLiveDiagnosis(cfg, target, eff, idleGuard, diag, now = Date.now())
     DEFERRED_USER_ACTIVE: ['顺延：检测到键鼠输入', 'Deferred: User Typing/Active', `距上次键鼠操作不足 ${cfg.inputIdleSeconds || 12}s，停手后自动发送。`, `Waiting for ${cfg.inputIdleSeconds || 12}s keyboard/mouse idle before sending.`],
     DEFERRED_DRAFT_PRESENT: ['草稿保护：输入框有未发送内容', 'Draft Protected: Input Non-Empty', '检测到聊天输入框有未发送文字，清空或发送后再自动压缩。', 'Chat input contains unsent text; deferred so your draft is never overwritten.'],
     DEFERRED_NO_CHAT_INPUT: ['挂起：焦点不在聊天输入框', 'Deferred: Focus Not in Chat', '未定位到空闲聊天输入框（焦点可能在编辑器或终端）。', 'Could not safely focus chat input; deferred to prevent misdirected keys.'],
+    DEFERRED_AGENT_RUNNING_UI: ['挂起：检测到回复生成中', 'Deferred: Agent Generating', '检测到停止按钮可见（当前窗口仍在输出），待回合彻底结束后自动发送。', 'Stop button is visible in the composer; waiting for generation to finish.'],
+    DEFERRED_SLASH_MENU_NOT_OPEN: ['挂起：未检测到斜杠命令菜单', 'Deferred: Slash Menu Not Open', '输入 /compact 后斜杠下拉菜单未弹出，已清空输入框避免误作纯文本发送。', 'Slash command menu did not open after typing /compact; input cleared to avoid plain-text submission.'],
   };
   if (skipRecent && deferredMap[skipRecent]) {
     const [tz, te, dz, de] = deferredMap[skipRecent];

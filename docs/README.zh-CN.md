@@ -22,10 +22,15 @@
 
 ---
 
-## v1.9.0–v1.9.3 增强版核心升级（Fork 专属优化）
+## v1.9.0–v1.9.4 增强版核心升级（Fork 专属优化）
 
 本仓库在原版 `FableFatale/antigravity-context-monitor`（`v1.8.29`）基础上进行了针对性稳定性与体验重构，彻底解决 Windows 环境下“自动压缩不触发 / 误触发接力 / 覆盖草稿 / 跨会话误发”等问题：
 
+- **v1.9.4 修复 `/compact` 被当作纯文本发送（Antigravity v2.43.1+ 斜杠命令菜单触发与真实 `CHECKPOINT` 校验）**：
+  - 根因：通过剪贴板 `Ctrl+V` / `Cmd+V` 粘贴 `"/compact"` 不会触发新版 Antigravity 的 `/` 斜杠命令下拉菜单，导致回车后直接把 `"/compact"` 当作普通聊天文本发给模型。
+  - 修复（Windows & macOS）：改用绕过中文输入法的 Win32 `SendInput` `KEYEVENTF_UNICODE` 逐字键入 `/compact`（附硬件 `SendKeys("/")` 回退），通过 UIAutomation 检查 `ExpandCollapsePattern` (`Expanded`) 与下拉项 `compact`，确认菜单弹出后再用 `InvokePattern`/`SelectionItemPattern`/回车选中生成命令胶囊并提交。若菜单未弹出则**硬中断并自动清空输入框**（`DEFERRED_SLASH_MENU_NOT_OPEN`），绝不以纯文本发出。
+  - 新增 UIA 停止按钮忙闲检测（`agy-stop-button` / `取消 (Ctrl+D)`），生成中自动挂起（`DEFERRED_AGENT_RUNNING_UI`）避免排队误发。
+  - 升级发送后校验为 `waitForCompactionOutcome()`：仅当日志出现真实 `CHECKPOINT` 才判定成功；若出现 `PLANNER_RESPONSE` 却无 `CHECKPOINT` 则立即标记 `SENT_PLAIN_TEXT_DETECTED` 并锁定本轮停止重试。
 - **v1.9.3 自动压缩可靠性彻底修复（SQLite 元数据兜底 + 单进程心跳协调 + 单次全候选标题匹配）**：
   - 新增只读 SQLite `conversation_summaries.db` 缓存回退（`loadConvSummariesFromDb`），当 MCP 进程无 `ANTIGRAVITY_LS_ADDRESS` 时仍能获取正式对话标题、子代理标识、`not_fully_idle` 与工作区名称，解决重命名/接力会话无法匹配窗口标题的问题。
   - 新增侧栏心跳文件协调（`sidecar-heartbeat.json`）与死进程锁回收：Sidecar 运行时 MCP 进程自动退让，彻底消除 `LOCKED_OTHER_PROCESS` 双进程锁竞争。
